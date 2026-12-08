@@ -1,7 +1,7 @@
 //! The request proof: made for every request, it opens `C` and checks one compiled policy.
 
 use ark_bn254::Fr;
-use ark_ff::{AdditiveGroup, Field, One, Zero};
+use ark_ff::{AdditiveGroup, Field, One, PrimeField, Zero};
 use ark_r1cs_std::{fields::fp::FpVar, prelude::*};
 use ark_relations::{
     gr1cs::{ConstraintSynthesizer, ConstraintSystemRef, SynthesisError, Variable},
@@ -137,6 +137,37 @@ impl ConstraintSynthesizer<Fr> for RequestCircuit<'_> {
                 }
                 Node::Add(a, b) => var(a) + var(b),
                 Node::MulConst(a, c) => var(a) * Fr::from(c),
+                // `a = q·c + r` with `r < c` and `q` as wide as `a`: over the integers that
+                // split is unique, and `q·c + r < 2^192` cannot wrap around the field.
+                Node::Mod(a, c) => {
+                    let value = |v: &FpVar<Fr>| {
+                        v.value().map(|x| {
+                            let x: u128 = x.into_bigint().0[..2]
+                                .iter()
+                                .rev()
+                                .fold(0, |acc, &limb| (acc << 64) | u128::from(limb));
+                            (x / u128::from(c), x % u128::from(c))
+                        })
+                    };
+                    let split = value(var(a));
+                    let q = FpVar::new_witness(cs.clone(), || {
+                        split
+                            .map(|(q, _)| Fr::from(q))
+                            .map_err(|_| SynthesisError::AssignmentMissing)
+                    })?;
+                    let r = FpVar::new_witness(cs.clone(), || {
+                        split
+                            .map(|(_, r)| Fr::from(r))
+                            .map_err(|_| SynthesisError::AssignmentMissing)
+                    })?;
+                    enforce_bits(&q, width(a))?;
+                    let r_bits = 64 - (c - 1).leading_zeros() as usize;
+                    enforce_bits(&r, r_bits)?;
+                    is_le(&r, &FpVar::Constant(Fr::from(c - 1)), r_bits, false)?
+                        .enforce_equal(&FpVar::Constant(Fr::one()))?;
+                    (&q * Fr::from(c) + &r).enforce_equal(var(a))?;
+                    r
+                }
                 Node::Lt(a, b) => is_le(var(a), var(b), width(a).max(width(b)), true)?,
                 Node::Le(a, b) => is_le(var(a), var(b), width(a).max(width(b)), false)?,
                 Node::Eq(a, b) => match policy.types()[a.index()] {

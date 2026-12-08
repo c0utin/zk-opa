@@ -48,6 +48,8 @@ pub enum Node {
     Add(NodeId, NodeId),
     /// Integer product with a constant.
     MulConst(NodeId, u64),
+    /// Integer remainder by a positive constant.
+    Mod(NodeId, u64),
     /// Integer `a < b`.
     Lt(NodeId, NodeId),
     /// Integer `a <= b`.
@@ -354,6 +356,11 @@ impl Builder {
             Node::MulConst(a, c) => Type::Int {
                 bits: int(a)? + bit_len(c),
             },
+            // The remainder is below `c`, and never wider than the dividend.
+            Node::Mod(a, c) if c > 0 => Type::Int {
+                bits: int(a)?.min(bit_len(c - 1)),
+            },
+            Node::Mod(..) => return Err(Error::Type { node: at }),
             Node::Lt(a, b) | Node::Le(a, b) => {
                 int(a)?;
                 int(b)?;

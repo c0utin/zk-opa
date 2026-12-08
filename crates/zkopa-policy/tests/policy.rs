@@ -289,7 +289,9 @@ fn constructs_outside_the_subset_are_rejected() {
             unsupported("`input.context.ip`"),
         ),
         ("input.request == 1", unsupported("`input.request`")),
-        ("input.request.a % 2 == 0", unsupported("`%`")),
+        ("input.request.a % input.request.b == 0", Kind::Divisor),
+        ("input.request.a % 0 == 0", Kind::Divisor),
+        ("(input.request.a - 1) % 2 == 0", Kind::Subtraction),
         ("input.request.a == null", unsupported("`null`")),
         (
             "input.request.a in input.request.b",
@@ -653,4 +655,15 @@ allow if {
     // An empty collection holds nothing.
     let empty = one("package p\nallow if input.request.a in []\n");
     assert!(!empty.eval(&[Value::U64(0)], &[0, 0, 0]).unwrap());
+}
+
+#[test]
+fn remainder_by_a_constant() {
+    let policy = one("package p\nallow if (input.request.a + 5) % 7 == input.subject.kyc_level\n");
+    let allow = |a, kyc| policy.eval(&[Value::U64(a)], &[0, kyc, 0]).unwrap();
+    assert!(allow(2, 0));
+    assert!(allow(3, 1));
+    assert!(!allow(3, 0));
+    // 2^64 - 1 + 5 overflows a u64; (2^64 + 4) % 7 is 6.
+    assert!(allow(MAX, 6));
 }

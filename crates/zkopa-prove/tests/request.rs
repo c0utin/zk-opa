@@ -317,3 +317,33 @@ allow if {
     });
     agree(&policies[0], cases.collect::<Vec<_>>());
 }
+
+#[test]
+fn remainders_match_the_evaluator_at_64_bit_boundaries() {
+    let policies = compile(
+        r#"
+package p
+
+even if input.request.amount % 2 == 0
+
+round if input.request.amount % 100 == 0
+
+spread if {
+    (input.request.amount + input.subject.income) % 7 < 3
+    input.subject.kyc_level % 1 == 0
+}
+
+wide if input.subject.income * 1000 % 18446744073709551557 > input.request.amount
+"#,
+    );
+    let mut rng = StdRng::seed_from_u64(11);
+    for policy in &policies {
+        let cases: Vec<_> = (0..120)
+            .map(|_| {
+                let attributes = [interesting(&mut rng), interesting(&mut rng), 0];
+                (vec![Value::U64(interesting(&mut rng))], attributes)
+            })
+            .collect();
+        agree(policy, cases);
+    }
+}

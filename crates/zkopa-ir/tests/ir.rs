@@ -227,6 +227,7 @@ fn everything() -> Policy {
     let not = push(&mut b, Node::Not(flag));
     let table = b.table("risk").unwrap();
     let score = push(&mut b, Node::Lookup(table, level));
+    let score = push(&mut b, Node::Mod(score, 1_000_003));
     let low = push(&mut b, Node::Lt(score, big));
     let t = push(&mut b, Node::And(low, low));
     let and = push(&mut b, Node::And(le, eq));

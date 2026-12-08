@@ -94,6 +94,7 @@ impl Policy {
                 Node::Attribute(k) => Slot::Int(attributes[k as usize].into()),
                 Node::Add(a, b) => Slot::Int(int(a) + int(b)),
                 Node::MulConst(a, c) => Slot::Int(int(a) * u128::from(c)),
+                Node::Mod(a, c) => Slot::Int(int(a) % u128::from(c)),
                 Node::Lt(a, b) => Slot::Bool(int(a) < int(b)),
                 Node::Le(a, b) => Slot::Bool(int(a) <= int(b)),
                 Node::Eq(a, b) => Slot::Bool(match (slots[a.index()], slots[b.index()]) {

@@ -382,7 +382,21 @@ impl<'a> Lower<'a> {
                         let den = a.den.checked_mul(d).ok_or(at(span, Kind::Constant))?;
                         Num { den, ..a }
                     }
-                    ArithOp::Mod => return Err(unsupported(span, "`%`")),
+                    ArithOp::Mod => {
+                        let modulus = match b {
+                            Num {
+                                pos: None,
+                                neg: None,
+                                k,
+                                den: 1,
+                            } if k > 0 => k,
+                            _ => return Err(at(rhs.span, Kind::Divisor)),
+                        };
+                        let modulus =
+                            u64::try_from(modulus).map_err(|_| at(rhs.span, Kind::Constant))?;
+                        let dividend = self.integer(a, lhs.span)?;
+                        Num::term(self.push(Node::Mod(dividend, modulus), span)?)
+                    }
                 })
             }
             ExprKind::Neg(inner) => Val::Num(self.num(inner)?.negate()),

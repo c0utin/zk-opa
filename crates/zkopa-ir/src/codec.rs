@@ -30,11 +30,12 @@ enum NodeKind {
     Not = 12,
     In = 13,
     Lookup = 14,
+    Mod = 15,
 }
 
 impl NodeKind {
     /// Every kind, at the index of its tag.
-    const ALL: [NodeKind; 15] = [
+    const ALL: [NodeKind; 16] = [
         NodeKind::Int,
         NodeKind::Bool,
         NodeKind::Bytes,
@@ -50,6 +51,7 @@ impl NodeKind {
         NodeKind::Not,
         NodeKind::In,
         NodeKind::Lookup,
+        NodeKind::Mod,
     ];
 }
 
@@ -180,6 +182,7 @@ fn put_node(out: &mut Vec<u8>, node: Node) {
         Node::Attribute(i) => (NodeKind::Attribute, i.into(), None),
         Node::Add(x, y) => (NodeKind::Add, x.0.into(), Some(y.0.into())),
         Node::MulConst(x, c) => (NodeKind::MulConst, x.0.into(), Some(c)),
+        Node::Mod(x, c) => (NodeKind::Mod, x.0.into(), Some(c)),
         Node::Lt(x, y) => (NodeKind::Lt, x.0.into(), Some(y.0.into())),
         Node::Le(x, y) => (NodeKind::Le, x.0.into(), Some(y.0.into())),
         Node::Eq(x, y) => (NodeKind::Eq, x.0.into(), Some(y.0.into())),
@@ -275,6 +278,7 @@ impl<'a> Reader<'a> {
             NodeKind::Attribute => Node::Attribute(self.u32()?),
             NodeKind::Add => Node::Add(self.node()?, self.node()?),
             NodeKind::MulConst => Node::MulConst(self.node()?, self.uint()?),
+            NodeKind::Mod => Node::Mod(self.node()?, self.uint()?),
             NodeKind::Lt => Node::Lt(self.node()?, self.node()?),
             NodeKind::Le => Node::Le(self.node()?, self.node()?),
             NodeKind::Eq => Node::Eq(self.node()?, self.node()?),
