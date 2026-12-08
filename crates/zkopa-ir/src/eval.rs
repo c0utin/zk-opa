@@ -19,10 +19,23 @@ enum Slot<'a> {
 }
 
 impl Policy {
+    /// Evaluates a policy that reads no state table. See [`Policy::eval_with`].
+    pub fn eval(&self, inputs: &[Value<'_>], attributes: &[u64]) -> Result<bool, Error> {
+        self.eval_with(inputs, attributes, |_, _| None)
+    }
+
     /// Evaluates the policy in the clear with exact integer arithmetic.
     ///
-    /// `inputs` follow [`Policy::inputs`] and `attributes` follow the schema.
-    pub fn eval(&self, inputs: &[Value<'_>], attributes: &[u64]) -> Result<bool, Error> {
+    /// `inputs` follow [`Policy::inputs`] and `attributes` follow the schema. `state` returns
+    /// the value at a key of a table, by index into [`Policy::tables`]. Every lookup is made,
+    /// in node order, even under a branch the decision does not depend on, because the circuit
+    /// opens every one: a missing key is [`Error::MissingState`], not a deny.
+    pub fn eval_with(
+        &self,
+        inputs: &[Value<'_>],
+        attributes: &[u64],
+        mut state: impl FnMut(u32, u64) -> Option<u64>,
+    ) -> Result<bool, Error> {
         if inputs.len() != self.inputs.len() {
             return Err(Error::InputCount {
                 expected: self.inputs.len(),
@@ -61,6 +74,15 @@ impl Policy {
                 _ => unreachable!("the type check makes this operand a boolean"),
             };
             let slot = match node {
+                Node::Lookup(t, k) => {
+                    // The type check bounds the key by 64 bits.
+                    let key = int(k) as u64;
+                    let value = state(t, key).ok_or_else(|| Error::MissingState {
+                        table: self.tables[t as usize].clone(),
+                        key,
+                    })?;
+                    Slot::Int(value.into())
+                }
                 Node::Int(c) => Slot::Int(c.into()),
                 Node::Bool(b) => Slot::Bool(b),
                 Node::Bytes(b) => Slot::Bytes(self.bytes(b)),

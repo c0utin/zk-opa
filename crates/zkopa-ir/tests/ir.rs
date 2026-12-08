@@ -225,7 +225,10 @@ fn everything() -> Policy {
     let s = b.set(vec![2, 3, 1 << 50]).unwrap();
     let member = push(&mut b, Node::In(level, s));
     let not = push(&mut b, Node::Not(flag));
-    let t = push(&mut b, Node::Bool(true));
+    let table = b.table("risk").unwrap();
+    let score = push(&mut b, Node::Lookup(table, level));
+    let low = push(&mut b, Node::Lt(score, big));
+    let t = push(&mut b, Node::And(low, low));
     let and = push(&mut b, Node::And(le, eq));
     let or = push(&mut b, Node::Or(lt, member));
     let and = push(&mut b, Node::And(and, or));
@@ -246,8 +249,15 @@ fn encoding_round_trips() {
         Value::Bytes("bøb".as_bytes()),
         Value::Bool(false),
     ];
-    assert!(decoded.eval(&inputs, &[0, 2]).unwrap());
-    assert!(!decoded.eval(&inputs, &[0, 300]).unwrap());
+    // The risk table scores key 2 at 299 and key 300 at 300.
+    let risk = |_, key: u64| Some(key.max(299));
+    assert!(decoded.eval_with(&inputs, &[0, 2], risk).unwrap());
+    assert!(!decoded.eval_with(&inputs, &[0, 300], risk).unwrap());
+    assert!(
+        !decoded
+            .eval_with(&inputs, &[0, 2], |_, _| Some(300))
+            .unwrap()
+    );
 }
 
 #[test]
@@ -275,15 +285,15 @@ fn encoding_rejects_damage() {
         }
     }
     let mut version = bytes;
-    version[0] = 2;
-    assert_eq!(Policy::decode(&version), Err(Error::Version(2)));
+    version[0] = 3;
+    assert_eq!(Policy::decode(&version), Err(Error::Version(3)));
 }
 
 #[test]
 fn encodings_are_canonical() {
     let bytes = affordability().encode();
     // The version byte, the 7-byte path, then the attribute count, 1.
-    assert_eq!(&bytes[..10], b"\x01\x07t/allow\x01");
+    assert_eq!(&bytes[..10], b"\x02\x07t/allow\x01");
     let mut padded = bytes[..9].to_vec();
     padded.extend_from_slice(&[0x81, 0x00]);
     padded.extend_from_slice(&bytes[10..]);
@@ -293,12 +303,15 @@ fn encodings_are_canonical() {
     let mut b = Builder::new(&schema(0));
     let t = b.push(Node::Bool(true)).unwrap();
     let bytes = b.finish("p".into(), t).unwrap().encode();
-    // version, path, attributes, inputs, sets, constants, 1 node: tag 1 value 1, root 0.
-    assert_eq!(bytes, b"\x01\x01p\x00\x00\x00\x00\x01\x01\x01\x00");
-    let repeated = b"\x01\x01p\x00\x00\x00\x00\x02\x01\x01\x01\x01\x00";
+    // version, path, attributes, inputs, sets, constants, tables, 1 node: tag 1 value 1,
+    // root 0.
+    assert_eq!(bytes, b"\x02\x01p\x00\x00\x00\x00\x00\x01\x01\x01\x00");
+    let repeated = b"\x02\x01p\x00\x00\x00\x00\x00\x02\x01\x01\x01\x01\x00";
     assert_eq!(Policy::decode(repeated), Err(Error::Noncanonical));
-    let unsorted = b"\x01\x01p\x00\x00\x01\x02\x02\x01\x00\x01\x01\x01\x00";
+    let unsorted = b"\x02\x01p\x00\x00\x01\x02\x02\x01\x00\x00\x01\x01\x01\x00";
     assert_eq!(Policy::decode(unsorted), Err(Error::Noncanonical));
+    let table_twice = b"\x02\x01p\x00\x00\x00\x00\x02\x01t\x01t\x01\x01\x01\x00";
+    assert_eq!(Policy::decode(table_twice), Err(Error::Noncanonical));
 }
 
 #[test]

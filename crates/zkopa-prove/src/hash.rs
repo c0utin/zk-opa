@@ -38,6 +38,7 @@ pub(crate) enum Domain {
     Commitment = 3,
     RevocationTag = 4,
     Node = 5,
+    StateLeaf = 6,
 }
 
 /// The first element absorbed. The sponge does no padding, so the length goes in here: two

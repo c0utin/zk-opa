@@ -3,11 +3,12 @@
 use ark_std::rand::{SeedableRng, rngs::StdRng};
 use ed25519_dalek::{Signer, SigningKey};
 use zkopa_ir::Schema;
+use zkopa_kernel::StateRoot;
 use zkopa_kernel::{
     Decision, FeedUpdate, Query, Reason, Value, Verifier, attach_signature, request_inputs,
 };
 use zkopa_prove::{
-    Credential, Error, Fr, IssuerKey, Params, Prover, Request, RevocationTree, setup,
+    Credential, Error, Fr, IssuerKey, Params, Prover, Request, RevocationTree, StateTree, setup,
 };
 
 const START: u64 = 1_700_000_000_000;
@@ -40,6 +41,7 @@ fn feed(sequence: u64, root: Fr, revoked: Vec<Fr>) -> FeedUpdate {
         min_bundle_version: 1,
         revoked,
         roots: vec![(EPOCH, root)],
+        states: vec![],
     }
 }
 
@@ -90,6 +92,7 @@ fn the_kernel_allows_an_honest_request_and_denies_changes_and_revocation() {
         ts: NOW,
         nonce: Fr::from(nonce),
         root_epoch: EPOCH,
+        state: &[],
     };
     let decide = |input: &[(&str, Value<'_>)], token: &[u8]| {
         verifier.decide(
@@ -161,6 +164,7 @@ fn the_kernel_allows_an_honest_request_and_denies_changes_and_revocation() {
         &token.claims,
         AUDIENCE,
         PATH,
+        &[],
         &bundle.policies[0].layout,
         &input,
     );
@@ -218,4 +222,127 @@ fn login_refuses_credentials_the_circuit_would_reject() {
         prover.login(other, &revoked, EPOCH, &mut rng),
         Err(Error::Signature)
     ));
+}
+
+#[test]
+fn a_request_reads_a_state_table_at_its_signed_root() {
+    let mut rng = StdRng::seed_from_u64(44);
+    let root = SigningKey::from_bytes(&[7; 32]);
+    let issuer = IssuerKey::generate(&mut rng);
+    let schema = Schema::new(vec!["income".into()]).unwrap();
+    let source = r#"
+package transfers.create
+
+allow if {
+    input.request.amount <= data.limits[input.request.account]
+    input.subject.income >= 1
+}
+"#;
+    let policies = zkopa_policy::compile(source, &schema).unwrap();
+    let params = Params {
+        version: 1,
+        window_ms: 30_000,
+        stale_ms: 60_000,
+        session_epochs: 2,
+    };
+    let (bundle, prover) = setup(schema, issuer.public(), params, policies, &mut rng).unwrap();
+    assert_eq!(bundle.policies[0].tables, ["limits"]);
+    let verifier = Verifier::new(START, &root.verifying_key().to_bytes(), AUDIENCE, &{
+        sign(&root, bundle.encode())
+    })
+    .unwrap();
+    let limits: StateTree = [(3, 500), (4, 900)].into_iter().collect();
+    let revoked = RevocationTree::default();
+    let publish = |sequence, states: Vec<StateRoot>| {
+        let update = FeedUpdate {
+            states,
+            ..feed(sequence, revoked.root(), vec![])
+        };
+        verifier
+            .apply_feed(NOW, &sign(&root, update.encode()))
+            .unwrap();
+    };
+    let limits_root = |root| StateRoot {
+        table: "limits".into(),
+        epoch: EPOCH,
+        root,
+    };
+    publish(1, vec![limits_root(limits.root())]);
+
+    let credential = Credential {
+        id: 1,
+        attributes: vec![5],
+        exp: EPOCH + 10,
+    };
+    let session = prover
+        .login(issuer.sign(credential, &mut rng), &revoked, EPOCH, &mut rng)
+        .unwrap();
+    let input = |account, amount| {
+        [
+            ("request.amount", Value::U64(amount)),
+            ("request.account", Value::U64(account)),
+        ]
+    };
+    let mut prove = |nonce: u64, input: &[(&str, Value<'_>)], state| {
+        let request = Request {
+            audience: AUDIENCE,
+            policy: PATH,
+            input,
+            ts: NOW,
+            nonce: Fr::from(nonce),
+            root_epoch: EPOCH,
+            state,
+        };
+        prover.prove(&session, request, &mut rng)
+    };
+    let decide = |input: &[(&str, Value<'_>)], token: &[u8]| {
+        verifier.decide(
+            NOW,
+            Query {
+                policy: PATH,
+                input,
+                token,
+            },
+        )
+    };
+    let state = [("limits", &limits)];
+
+    let token = prove(1, &input(3, 500), &state).unwrap().encode();
+    assert!(matches!(decide(&input(3, 500), &token), Decision::Allow(_)));
+    // The proof covers the account: the same amount under another account is another request.
+    let token = prove(2, &input(3, 500), &state).unwrap().encode();
+    assert_eq!(
+        decide(&input(4, 500), &token),
+        Decision::Deny(Reason::BadRequestProof)
+    );
+    assert!(matches!(
+        prove(3, &input(3, 501), &state),
+        Err(Error::Denied)
+    ));
+    assert!(matches!(
+        prove(4, &input(5, 1), &state),
+        Err(Error::MissingState { key: 5, .. })
+    ));
+    assert!(matches!(
+        prove(5, &input(3, 1), &[]),
+        Err(Error::MissingTable(_))
+    ));
+
+    // A client that proves against an old table is denied once the owner publishes a new root.
+    let old = prove(6, &input(4, 900), &state).unwrap().encode();
+    let lowered: StateTree = [(3, 500), (4, 100)].into_iter().collect();
+    publish(2, vec![limits_root(lowered.root())]);
+    assert_eq!(
+        decide(&input(4, 900), &old),
+        Decision::Deny(Reason::BadRequestProof)
+    );
+    // Without a root for the table at the token's epoch, the kernel cannot check the proof.
+    let token = prove(7, &input(3, 100), &[("limits", &lowered)])
+        .unwrap()
+        .encode();
+    publish(3, vec![]);
+    assert_eq!(
+        decide(&input(3, 100), &token),
+        Decision::Deny(Reason::StateRoot)
+    );
 }

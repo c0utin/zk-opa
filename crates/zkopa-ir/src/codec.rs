@@ -3,7 +3,7 @@
 
 use crate::{Builder, Error, Field, FieldType, Node, NodeId, Policy};
 
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 
 /// LEB128 stores 7 value bits per byte, low group first.
 const GROUP_BITS: u32 = 7;
@@ -29,11 +29,12 @@ enum NodeKind {
     Or = 11,
     Not = 12,
     In = 13,
+    Lookup = 14,
 }
 
 impl NodeKind {
     /// Every kind, at the index of its tag.
-    const ALL: [NodeKind; 14] = [
+    const ALL: [NodeKind; 15] = [
         NodeKind::Int,
         NodeKind::Bool,
         NodeKind::Bytes,
@@ -48,6 +49,7 @@ impl NodeKind {
         NodeKind::Or,
         NodeKind::Not,
         NodeKind::In,
+        NodeKind::Lookup,
     ];
 }
 
@@ -106,6 +108,9 @@ impl Policy {
             put_all(out, set, |out, &v| put(out, v));
         });
         put_all(&mut out, &self.bytes, |out, b| put_bytes(out, b));
+        put_all(&mut out, &self.tables, |out, t| {
+            put_bytes(out, t.as_bytes())
+        });
         put_all(&mut out, &self.nodes, |out, &node| put_node(out, node));
         put(&mut out, self.root.0.into());
         out
@@ -138,6 +143,11 @@ impl Policy {
         for i in 0..r.count()? {
             let len = r.count()?;
             if b.bytes(r.take(len)?)? as usize != i {
+                return Err(Error::Noncanonical);
+            }
+        }
+        for i in 0..r.count()? {
+            if b.table(&r.string()?)? as usize != i {
                 return Err(Error::Noncanonical);
             }
         }
@@ -177,6 +187,7 @@ fn put_node(out: &mut Vec<u8>, node: Node) {
         Node::Or(x, y) => (NodeKind::Or, x.0.into(), Some(y.0.into())),
         Node::Not(x) => (NodeKind::Not, x.0.into(), None),
         Node::In(x, s) => (NodeKind::In, x.0.into(), Some(s.into())),
+        Node::Lookup(t, k) => (NodeKind::Lookup, t.into(), Some(k.0.into())),
     };
     out.push(kind as u8);
     put(out, a);
@@ -271,6 +282,7 @@ impl<'a> Reader<'a> {
             NodeKind::Or => Node::Or(self.node()?, self.node()?),
             NodeKind::Not => Node::Not(self.node()?),
             NodeKind::In => Node::In(self.node()?, self.u32()?),
+            NodeKind::Lookup => Node::Lookup(self.u32()?, self.node()?),
         })
     }
 

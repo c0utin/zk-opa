@@ -47,11 +47,14 @@ pub struct Bundle {
     pub policies: Vec<Policy>,
 }
 
-/// One decision path, its input layout and its request verifying key.
+/// One decision path, its input layout, the state tables it reads and its request verifying
+/// key.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Policy {
     pub path: String,
     pub layout: Vec<Field>,
+    /// The state tables whose roots the request proof takes, in order.
+    pub tables: Vec<String>,
     pub key: VerifyingKey,
 }
 
@@ -75,6 +78,10 @@ impl Bundle {
             for field in &policy.layout {
                 writer.bytes(field.name.as_bytes());
                 writer.u8(field.ty as u8);
+            }
+            writer.count(policy.tables.len());
+            for table in &policy.tables {
+                writer.bytes(table.as_bytes());
             }
             writer.ark_bytes(&policy.key);
         }
@@ -108,8 +115,19 @@ impl Bundle {
                 if has_duplicate(&layout, |field| &field.name) {
                     return Err(DecodeError::Duplicate);
                 }
+                let tables = (0..reader.count()?)
+                    .map(|_| Ok(reader.str()?.to_owned()))
+                    .collect::<Result<Vec<_>, DecodeError>>()?;
+                if has_duplicate(&tables, String::as_str) {
+                    return Err(DecodeError::Duplicate);
+                }
                 let key = reader.ark_bytes()?;
-                Ok(Policy { path, layout, key })
+                Ok(Policy {
+                    path,
+                    layout,
+                    tables,
+                    key,
+                })
             })
             .collect::<Result<Vec<_>, DecodeError>>()?;
         if has_duplicate(&policies, |policy| &policy.path) {

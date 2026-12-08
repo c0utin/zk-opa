@@ -36,8 +36,8 @@ pub use crate::{
         revocation_tag,
     },
     login::LoginCircuit,
-    request::RequestCircuit,
-    tree::{DEPTH, RevocationTree},
+    request::{Opening, RequestCircuit, lookups},
+    tree::{DEPTH, RevocationTree, STATE_DEPTH, StateTree},
 };
 
 /// The width of a `u64`, the range every attribute and `u64` input is checked to lie in.
@@ -64,6 +64,10 @@ pub enum Error {
     InputMismatch,
     #[error("the policy does not allow this request")]
     Denied,
+    #[error("no state is given for table {0}")]
+    MissingTable(String),
+    #[error("state table {table} has no value at key {key}")]
+    MissingState { table: String, key: u64 },
     #[error("constraint synthesis failed: {0}")]
     Synthesis(#[from] SynthesisError),
 }
@@ -137,9 +141,14 @@ pub fn setup(
         .into_iter()
         .map(|policy| {
             let layout = layout(&policy);
-            let public = vec![Fr::from(0); zkopa_kernel::REQUEST_FIXED_INPUTS + layout.len()];
+            let public =
+                vec![
+                    Fr::from(0);
+                    zkopa_kernel::REQUEST_FIXED_INPUTS + policy.tables().len() + layout.len()
+                ];
             let zeros = vec![0; attributes];
-            let circuit = RequestCircuit::new(&policy, &public, &zeros, Fr::from(0))?;
+            let openings = vec![Opening::BLANK; lookups(&policy)];
+            let circuit = RequestCircuit::new(&policy, &public, &zeros, Fr::from(0), &openings)?;
             let key = Groth16::<Bn254>::generate_random_parameters_with_reduction(circuit, rng)?;
             Ok(Prepared {
                 policy,
@@ -163,6 +172,7 @@ pub fn setup(
             .map(|p| zkopa_kernel::Policy {
                 path: p.policy.path().to_owned(),
                 layout: p.layout.clone(),
+                tables: p.policy.tables().to_vec(),
                 key: verifying_key(&p.key),
             })
             .collect(),
@@ -282,8 +292,11 @@ pub struct Request<'a> {
     pub ts: u64,
     /// Unique per request: the kernel denies a nonce it has seen.
     pub nonce: Fr,
-    /// The feed epoch whose revocation root the service will accept.
+    /// The feed epoch whose revocation root, and state table roots, the service will accept.
     pub root_epoch: u64,
+    /// The state tables the policy reads, by name, as published for `root_epoch`. Extra
+    /// tables are ignored.
+    pub state: &'a [(&'a str, &'a StateTree)],
 }
 
 const MAGIC: &Magic = b"ZKPV";
@@ -371,10 +384,25 @@ impl Prover {
             nonce: request.nonce,
             root_epoch: request.root_epoch,
         };
+        let tables = prepared
+            .policy
+            .tables()
+            .iter()
+            .map(|name| {
+                request
+                    .state
+                    .iter()
+                    .find(|(table, _)| table == name)
+                    .map(|&(_, tree)| tree)
+                    .ok_or_else(|| Error::MissingTable(name.clone()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let state_roots: Vec<Fr> = tables.iter().map(|tree| tree.root()).collect();
         let public = zkopa_kernel::request_inputs(
             &claims,
             request.audience,
             request.policy,
+            &state_roots,
             &prepared.layout,
             request.input,
         )
@@ -393,13 +421,35 @@ impl Prover {
             })
             .collect();
         let attributes = &session.credential.credential.attributes;
-        match prepared.policy.eval(&values, attributes) {
+        // The evaluator makes every lookup in node order, the order the circuit takes them.
+        let mut openings = Vec::new();
+        let allowed = prepared
+            .policy
+            .eval_with(&values, attributes, |table, key| {
+                let tree = tables[table as usize];
+                let value = tree.get(key)?;
+                openings.push(Opening {
+                    value,
+                    siblings: tree.siblings(key),
+                });
+                Some(value)
+            });
+        match allowed {
             Ok(true) => {}
             Ok(false) => return Err(Error::Denied),
+            Err(zkopa_ir::Error::MissingState { table, key }) => {
+                return Err(Error::MissingState { table, key });
+            }
             Err(_) => return Err(Error::InputMismatch),
         }
 
-        let circuit = RequestCircuit::new(&prepared.policy, &public, attributes, session.blinding)?;
+        let circuit = RequestCircuit::new(
+            &prepared.policy,
+            &public,
+            attributes,
+            session.blinding,
+            &openings,
+        )?;
         let request_proof = proof(Groth16::<Bn254>::create_random_proof_with_reduction(
             circuit,
             &prepared.key,

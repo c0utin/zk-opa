@@ -97,6 +97,8 @@ pub enum Kind {
     Product,
     #[error("a constant does not fit in {} bits", u64::BITS)]
     Constant,
+    #[error("a state table key may exceed {} bits", u64::BITS)]
+    KeyWidth,
     #[error("`{0}` uses itself")]
     Recursion(String),
     #[error("`{0}` is assigned twice in one body")]

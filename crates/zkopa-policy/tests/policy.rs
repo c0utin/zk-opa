@@ -279,7 +279,10 @@ fn constructs_outside_the_subset_are_rejected() {
             "input.request.a = 1",
             unsupported("assignment or unification"),
         ),
-        ("data.limits.max > 1", unsupported("a `data` document")),
+        (
+            "data.limits.max > 1",
+            unsupported("a `data` document other than a state table lookup"),
+        ),
         ("other > 1", unsupported("the variable or rule `other`")),
         (
             "input.context.ip == \"x\"",
@@ -549,4 +552,70 @@ fn recursive_and_reassigned_rules_are_rejected() {
         compile(twice, &schema()),
         Err(Error::At { kind: Kind::Reassigned(name), .. }) if name == "x"
     ));
+}
+
+#[test]
+fn state_tables_are_read_by_key() {
+    let policy = one(r#"
+package loans.apply
+
+allow if {
+    data.risk.score[input.subject.income] < 50
+    input.request.amount <= data.limits[input.request.account] + 10
+}
+"#);
+    assert_eq!(policy.tables(), ["risk.score", "limits"]);
+    assert_eq!(
+        layout(&policy),
+        [
+            ("request.amount", FieldType::U64),
+            ("request.account", FieldType::U64)
+        ]
+    );
+    let decoded = Policy::decode(&policy.encode()).unwrap();
+    assert_eq!(decoded, policy);
+    let state = |risk: u64, limit: u64| {
+        move |table: u32, key: u64| match (table, key) {
+            (0, 7) => Some(risk),
+            (1, 3) => Some(limit),
+            _ => None,
+        }
+    };
+    let allow = |amount, risk, limit| {
+        policy.eval_with(
+            &[Value::U64(amount), Value::U64(3)],
+            &[7, 0, 0],
+            state(risk, limit),
+        )
+    };
+    assert!(allow(110, 49, 100).unwrap());
+    assert!(!allow(111, 49, 100).unwrap());
+    assert!(!allow(1, 50, 100).unwrap());
+    // A key the client cannot open makes the request unprovable rather than undefined.
+    assert_eq!(
+        policy.eval_with(&[Value::U64(1), Value::U64(4)], &[7, 0, 0], state(0, 0)),
+        Err(zkopa_ir::Error::MissingState {
+            table: "limits".into(),
+            key: 4
+        })
+    );
+}
+
+#[test]
+fn state_table_keys_fit_in_64_bits() {
+    let error = compile(
+        "package p\nallow if data.t[input.subject.income + 1] > 0\n",
+        &schema(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            Error::At {
+                kind: Kind::KeyWidth,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
 }

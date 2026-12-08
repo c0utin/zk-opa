@@ -4,7 +4,7 @@
 use ark_std::rand::{Rng, SeedableRng, rngs::StdRng};
 use zkopa_ir::{FieldType, Policy, Schema};
 use zkopa_kernel::{Claims, Field, Type, Value};
-use zkopa_prove::{Fr, RequestCircuit, commitment, is_satisfied};
+use zkopa_prove::{Fr, Opening, RequestCircuit, StateTree, commitment, is_satisfied};
 
 const MAX: u64 = u64::MAX;
 
@@ -55,11 +55,12 @@ fn circuit(policy: &Policy, input: &[Value<'_>], attributes: &[u64]) -> bool {
         &claims(attributes, blinding),
         "transfers",
         policy.path(),
+        &[],
         &layout,
         &named,
     )
     .unwrap();
-    is_satisfied(RequestCircuit::new(policy, &public, attributes, blinding).unwrap()).unwrap()
+    is_satisfied(RequestCircuit::new(policy, &public, attributes, blinding, &[]).unwrap()).unwrap()
 }
 
 fn eval(policy: &Policy, input: &[Value<'_>], attributes: &[u64]) -> bool {
@@ -238,13 +239,54 @@ fn attributes_must_open_the_commitment() {
         policy.path(),
         &[],
         &[],
+        &[],
     )
     .unwrap();
     let satisfied = |attributes: &[u64], blinding| {
-        is_satisfied(RequestCircuit::new(policy, &public, attributes, blinding).unwrap()).unwrap()
+        is_satisfied(RequestCircuit::new(policy, &public, attributes, blinding, &[]).unwrap())
+            .unwrap()
     };
     assert!(satisfied(&honest, blinding));
     assert!(!satisfied(&[11, 0, 0], blinding));
     assert!(!satisfied(&[10, 0, 1], blinding));
     assert!(!satisfied(&honest, blinding + Fr::from(1u64)));
+}
+
+#[test]
+fn a_lookup_must_open_the_signed_root() {
+    let policies = compile("package p\nallow if data.limits[input.request.account] >= 100\n");
+    let policy = &policies[0];
+    let blinding = Fr::from(1234u64);
+    let attributes = [0, 0, 0];
+    let tree: StateTree = [(7, 150), (8, 50)].into_iter().collect();
+    let satisfied = |root: Fr, account: u64, opening: Opening| {
+        let public = zkopa_kernel::request_inputs(
+            &claims(&attributes, blinding),
+            "transfers",
+            policy.path(),
+            &[root],
+            &layout(policy),
+            &[("request.account", Value::U64(account))],
+        )
+        .unwrap();
+        let openings = [opening];
+        is_satisfied(
+            RequestCircuit::new(policy, &public, &attributes, blinding, &openings).unwrap(),
+        )
+        .unwrap()
+    };
+    let open = |key, value| Opening {
+        value,
+        siblings: tree.siblings(key),
+    };
+    assert!(satisfied(tree.root(), 7, open(7, 150)));
+    // Key 8 holds 50: its honest opening denies, and claiming 150 does not open the root.
+    assert!(!satisfied(tree.root(), 8, open(8, 50)));
+    assert!(!satisfied(tree.root(), 8, open(8, 150)));
+    // Key 7's opening does not open key 8, and no opening opens another root.
+    assert!(!satisfied(tree.root(), 8, open(7, 150)));
+    let other: StateTree = [(7, 150)].into_iter().collect();
+    assert!(!satisfied(other.root(), 7, open(7, 150)));
+    // An absent key's leaf is empty, which no value's leaf matches.
+    assert!(!satisfied(tree.root(), 9, open(9, 0)));
 }

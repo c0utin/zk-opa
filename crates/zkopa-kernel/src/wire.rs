@@ -9,7 +9,7 @@ use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
 use ed25519_dalek::{Signature, VerifyingKey};
 
 /// The only version of each message this kernel reads and writes.
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 
 /// The length of the magic that names a message's kind.
 pub const MAGIC_LEN: usize = 4;

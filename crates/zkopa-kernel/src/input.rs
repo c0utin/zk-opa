@@ -111,32 +111,31 @@ pub fn login_inputs(issuer: Issuer, revocation_root: Fr, claims: &Claims) -> [Fr
     ]
 }
 
-/// The request proof's public inputs: `C`, audience, decision path, ts, nonce, root epoch, then
-/// the `input` fields in layout order.
+/// The request proof's public inputs: `C`, audience, decision path, ts, nonce, root epoch, the
+/// root of each state table the policy reads at the root epoch, then the `input` fields in
+/// layout order.
 ///
 /// Every layout field must appear in `input` exactly once with its type, and nothing else may.
 pub fn request_inputs(
     claims: &Claims,
     audience: &str,
     policy: &str,
+    state_roots: &[Fr],
     layout: &[Field],
     input: &[(&str, Value<'_>)],
 ) -> Result<Vec<Fr>, InputMismatch> {
-    request_inputs_encoded(
+    let fields = encode_fields(layout, input)?;
+    Ok(request_inputs_encoded(
         claims,
         encode_bytes(audience.as_bytes()),
         encode_bytes(policy.as_bytes()),
-        layout,
-        input,
-    )
+        state_roots,
+        &fields,
+    ))
 }
 
-/// `request_inputs` with the audience and decision path already encoded, so the verifier hashes
-/// them once at load instead of on every request.
-pub(crate) fn request_inputs_encoded(
-    claims: &Claims,
-    audience: Fr,
-    policy: Fr,
+/// The `input` fields in layout order, encoded.
+pub(crate) fn encode_fields(
     layout: &[Field],
     input: &[(&str, Value<'_>)],
 ) -> Result<Vec<Fr>, InputMismatch> {
@@ -145,7 +144,28 @@ pub(crate) fn request_inputs_encoded(
     if input.len() != layout.len() {
         return Err(InputMismatch);
     }
-    let mut inputs = Vec::with_capacity(REQUEST_FIXED_INPUTS + layout.len());
+    layout
+        .iter()
+        .map(|field| {
+            let mut matches = input.iter().filter(|(name, _)| *name == field.name);
+            match (matches.next(), matches.next()) {
+                (Some((_, value)), None) if value.ty() == field.ty => Ok(value.encode()),
+                _ => Err(InputMismatch),
+            }
+        })
+        .collect()
+}
+
+/// `request_inputs` with the audience and decision path already encoded, so the verifier hashes
+/// them once at load instead of on every request, and the fields already checked.
+pub(crate) fn request_inputs_encoded(
+    claims: &Claims,
+    audience: Fr,
+    policy: Fr,
+    state_roots: &[Fr],
+    fields: &[Fr],
+) -> Vec<Fr> {
+    let mut inputs = Vec::with_capacity(REQUEST_FIXED_INPUTS + state_roots.len() + fields.len());
     inputs.extend([
         claims.commitment,
         audience,
@@ -154,15 +174,7 @@ pub(crate) fn request_inputs_encoded(
         claims.nonce,
         Fr::from(claims.root_epoch),
     ]);
-    for field in layout {
-        let mut matches = input.iter().filter(|(name, _)| *name == field.name);
-        let (Some((_, value)), None) = (matches.next(), matches.next()) else {
-            return Err(InputMismatch);
-        };
-        if value.ty() != field.ty {
-            return Err(InputMismatch);
-        }
-        inputs.push(value.encode());
-    }
-    Ok(inputs)
+    inputs.extend_from_slice(state_roots);
+    inputs.extend_from_slice(fields);
+    inputs
 }

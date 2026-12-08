@@ -44,6 +44,7 @@ pub fn prove(args: Prove, now_ms: u64) -> anyhow::Result<()> {
         ts: now_ms,
         nonce: Fr::rand(&mut OsRng),
         root_epoch: args.epoch,
+        state: &[],
     };
     let token = prover
         .prove(&session, request, &mut OsRng)

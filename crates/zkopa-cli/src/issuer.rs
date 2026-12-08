@@ -99,6 +99,7 @@ pub fn feed(args: Feed, now_ms: u64) -> anyhow::Result<()> {
         roots: (first_epoch..=args.epoch)
             .map(|epoch| (epoch, revocation_root))
             .collect(),
+        states: Vec::new(),
     };
     files::write(&args.out, &sign(&root, update.encode()))
 }

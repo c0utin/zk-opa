@@ -126,6 +126,7 @@ fn bundle() -> Bundle {
     let policy = |path: &str| Policy {
         path: path.to_owned(),
         layout: layout(),
+        tables: Vec::new(),
         key: vk(&KEYS.request),
     };
     Bundle {
@@ -159,6 +160,7 @@ fn feed(sequence: u64, issued_ms: u64) -> FeedUpdate {
             (ROOT_EPOCH, revocation_root(ROOT_EPOCH)),
             (LOGIN_EPOCH, revocation_root(LOGIN_EPOCH)),
         ],
+        states: Vec::new(),
     }
 }
 
@@ -190,7 +192,7 @@ fn claims(nonce: u64) -> Claims {
 fn prove(claims: Claims, audience: &str, path: &str, input: &[(&str, Value<'_>)]) -> Token {
     let mut rng = StdRng::seed_from_u64(claims.ts ^ claims.root_epoch);
     let login = login_inputs(issuer(), revocation_root(claims.login_epoch), &claims);
-    let request = request_inputs(&claims, audience, path, &layout(), input).unwrap();
+    let request = request_inputs(&claims, audience, path, &[], &layout(), input).unwrap();
     let mut prove = |key, inputs: Vec<Fr>| {
         to_kernel(
             Groth16::<Bn254>::create_random_proof_with_reduction(Inputs(inputs), key, &mut rng)
@@ -371,7 +373,7 @@ fn malformed_tokens_deny() {
     let mut trailing = honest.clone();
     trailing.push(0);
     let mut version = honest.clone();
-    version[4] = 2;
+    version[4] = 3;
     for bytes in [&honest[..TOKEN_LEN - 1], &trailing, &version, &[]] {
         assert_eq!(decide(&verifier, bytes), denied(Reason::BadToken));
     }
@@ -638,11 +640,18 @@ fn bundle_decoding_rejects_duplicates_versions_and_trailing_bytes() {
         Some(BundleError::Decode(DecodeError::Duplicate))
     );
 
+    let mut duplicate_table = bundle();
+    duplicate_table.policies[0].tables = vec!["limits".to_owned(), "limits".to_owned()];
+    assert_eq!(
+        load(duplicate_table.encode()),
+        Some(BundleError::Decode(DecodeError::Duplicate))
+    );
+
     let mut version = honest.encode();
-    version[4] = 2;
+    version[4] = 3;
     assert_eq!(
         load(version),
-        Some(BundleError::Decode(DecodeError::Version(2)))
+        Some(BundleError::Decode(DecodeError::Version(3)))
     );
 
     let mut trailing = honest.encode();

@@ -59,6 +59,9 @@ pub enum Node {
     Not(NodeId),
     /// Integer membership in a constant set, by index into the policy's sets ([`Policy::set`]).
     In(NodeId, u32),
+    /// The value at an integer key of a state table, by index into [`Policy::tables`]. The key
+    /// is below 2^64, and so is the value. The prover opens it against the table's signed root.
+    Lookup(u32, NodeId),
 }
 
 /// The type of a node's value.
@@ -144,6 +147,7 @@ pub struct Policy {
     types: Vec<Type>,
     sets: Vec<Box<[u64]>>,
     bytes: Vec<Box<[u8]>>,
+    tables: Vec<String>,
     root: NodeId,
 }
 
@@ -188,6 +192,12 @@ impl Policy {
     pub fn bytes(&self, index: u32) -> &[u8] {
         &self.bytes[index as usize]
     }
+
+    /// The state tables the policy reads, in order of first use. The request proof takes the
+    /// signed root of each, in this order, as public inputs.
+    pub fn tables(&self) -> &[String] {
+        &self.tables
+    }
 }
 
 /// Builds one policy, type-checking each node as it is pushed. Identical nodes are shared, so
@@ -200,6 +210,7 @@ pub struct Builder {
     types: Vec<Type>,
     sets: Vec<Box<[u64]>>,
     bytes: Vec<Box<[u8]>>,
+    tables: Vec<String>,
     interned: HashMap<Node, NodeId>,
 }
 
@@ -218,6 +229,7 @@ impl Builder {
             types: Vec::new(),
             sets: Vec::new(),
             bytes: Vec::new(),
+            tables: Vec::new(),
             interned: HashMap::new(),
         }
     }
@@ -257,6 +269,22 @@ impl Builder {
         intern(&mut self.bytes, value)
     }
 
+    /// Returns the index of the state table `name`, adding it on first use.
+    pub fn table(&mut self, name: &str) -> Result<u32, Error> {
+        if name.is_empty() {
+            return Err(Error::EmptyTable);
+        }
+        let index = self
+            .tables
+            .iter()
+            .position(|t| t == name)
+            .unwrap_or_else(|| {
+                self.tables.push(name.into());
+                self.tables.len() - 1
+            });
+        u32::try_from(index).map_err(|_| Error::TooLarge)
+    }
+
     /// Type-checks `node` and returns its id, or the id of the identical node already pushed.
     pub fn push(&mut self, node: Node) -> Result<NodeId, Error> {
         if let Some(&id) = self.interned.get(&node) {
@@ -286,6 +314,7 @@ impl Builder {
             types: self.types,
             sets: self.sets,
             bytes: self.bytes,
+            tables: self.tables,
             root,
         })
     }
@@ -345,7 +374,15 @@ impl Builder {
                 int(a)?;
                 Type::Bool
             }
-            Node::Bytes(_) | Node::Attribute(_) | Node::In(..) => return Err(out_of_range),
+            Node::Lookup(t, k) if (t as usize) < self.tables.len() => {
+                if int(k)? > u64::BITS {
+                    return Err(Error::KeyWidth { node: at });
+                }
+                Type::U64
+            }
+            Node::Bytes(_) | Node::Attribute(_) | Node::In(..) | Node::Lookup(..) => {
+                return Err(out_of_range);
+            }
         };
         match t {
             Type::Int { bits } if bits > MAX_BITS => Err(Error::TooWide { node: at, bits }),
@@ -376,6 +413,10 @@ pub enum Error {
     FieldType(String),
     #[error("empty decision path")]
     EmptyPath,
+    #[error("empty state table name")]
+    EmptyTable,
+    #[error("node {node}: a state table key may need more than 64 bits")]
+    KeyWidth { node: u32 },
     #[error("too many nodes or names")]
     TooLarge,
     #[error("node {node}: an operand does not precede it")]
@@ -410,4 +451,6 @@ pub enum Error {
     InputType(String),
     #[error("expected {expected} attributes, got {got}")]
     AttributeCount { expected: usize, got: usize },
+    #[error("no value for key {key} of state table `{table}`")]
+    MissingState { table: String, key: u64 },
 }

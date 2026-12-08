@@ -113,6 +113,7 @@ async fn a_service_allows_the_proven_request_and_nothing_else() {
         min_bundle_version: 1,
         revoked: vec![],
         roots: vec![(EPOCH, revoked.root())],
+        states: vec![],
     };
     verifier
         .apply_feed(start, &sign(&root, feed.encode()))
@@ -134,6 +135,7 @@ async fn a_service_allows_the_proven_request_and_nothing_else() {
             ts: now_ms(),
             nonce: Fr::from(nonce),
             root_epoch: EPOCH,
+            state: &[],
         };
         let token = prover.prove(&session, request, &mut rng).unwrap();
         URL_SAFE_NO_PAD.encode(token.encode())

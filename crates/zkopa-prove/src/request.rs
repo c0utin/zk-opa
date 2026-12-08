@@ -1,7 +1,7 @@
 //! The request proof: made for every request, it opens `C` and checks one compiled policy.
 
 use ark_bn254::Fr;
-use ark_ff::{Field, One, Zero};
+use ark_ff::{AdditiveGroup, Field, One, Zero};
 use ark_r1cs_std::{fields::fp::FpVar, prelude::*};
 use ark_relations::{
     gr1cs::{ConstraintSynthesizer, ConstraintSystemRef, SynthesisError, Variable},
@@ -10,31 +10,70 @@ use ark_relations::{
 use zkopa_ir::{Node, NodeId, Policy, Type};
 use zkopa_kernel::{REQUEST_FIXED_INPUTS, encode_bytes};
 
-use crate::{Error, U64_BITS, enforce_bits, input, issuer::commitment_var, witness};
+use crate::{
+    Error, U64_BITS, enforce_bits,
+    hash::{Domain, hash_var},
+    input,
+    issuer::commitment_var,
+    tree::{STATE_DEPTH, root_var},
+    witness,
+};
+
+/// What the prover knows about one lookup: the value at the key and the key's siblings in the
+/// table's tree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Opening {
+    pub value: u64,
+    pub siblings: [Fr; STATE_DEPTH],
+}
+
+impl Opening {
+    /// The opening setup builds the circuit with; its values do not matter.
+    pub(crate) const BLANK: Self = Self {
+        value: 0,
+        siblings: [Fr::ZERO; STATE_DEPTH],
+    };
+}
 
 /// Proves that the attributes committed to in `C` satisfy `policy` for the request's `input`.
 ///
 /// The public inputs are the kernel's request inputs (`zkopa_kernel::request_inputs`): `C`,
-/// audience, decision path, ts, nonce, root epoch, then the `input` fields in layout order. All
-/// but `C` and the fields appear in no constraint; they are public only to bind the proof.
+/// audience, decision path, ts, nonce, root epoch, one root per state table, then the `input`
+/// fields in layout order. The audience, path, ts, nonce and root epoch appear in no
+/// constraint; they are public only to bind the proof.
 #[derive(Clone, Copy, Debug)]
 pub struct RequestCircuit<'a> {
     policy: &'a Policy,
     public: &'a [Fr],
     attributes: &'a [u64],
     blinding: Fr,
+    openings: &'a [Opening],
+}
+
+/// How many lookup nodes `policy` has, and so how many openings its circuit takes.
+pub fn lookups(policy: &Policy) -> usize {
+    policy
+        .nodes()
+        .iter()
+        .filter(|node| matches!(node, Node::Lookup(..)))
+        .count()
 }
 
 impl<'a> RequestCircuit<'a> {
     /// `public` is what `zkopa_kernel::request_inputs` returns for the request; `attributes`
-    /// follow the schema and open `C` with `blinding`.
+    /// follow the schema and open `C` with `blinding`; `openings` has one entry per lookup
+    /// node, in node order.
     pub fn new(
         policy: &'a Policy,
         public: &'a [Fr],
         attributes: &'a [u64],
         blinding: Fr,
+        openings: &'a [Opening],
     ) -> Result<Self, Error> {
-        if public.len() != REQUEST_FIXED_INPUTS + policy.inputs().len() {
+        if public.len() != REQUEST_FIXED_INPUTS + policy.tables().len() + policy.inputs().len() {
+            return Err(Error::InputMismatch);
+        }
+        if openings.len() != lookups(policy) {
             return Err(Error::InputMismatch);
         }
         if attributes.len() != policy.attributes() as usize {
@@ -48,6 +87,7 @@ impl<'a> RequestCircuit<'a> {
             public,
             attributes,
             blinding,
+            openings,
         })
     }
 }
@@ -59,7 +99,9 @@ impl ConstraintSynthesizer<Fr> for RequestCircuit<'_> {
             .iter()
             .map(|&value| input(&cs, value))
             .collect::<Result<Vec<_>, _>>()?;
-        let (fixed, fields) = public.split_at(REQUEST_FIXED_INPUTS);
+        let (fixed, rest) = public.split_at(REQUEST_FIXED_INPUTS);
+        let (roots, fields) = rest.split_at(self.policy.tables().len());
+        let mut openings = self.openings.iter();
         let attributes = self
             .attributes
             .iter()
@@ -109,6 +151,24 @@ impl ConstraintSynthesizer<Fr> for RequestCircuit<'_> {
                 Node::Not(a) => FpVar::Constant(Fr::one()) - var(a),
                 // The product of `x - s` is 0 exactly when `x` is in the set: each factor is
                 // a difference of integers below 2^128, so none wraps to 0.
+                // The value is a witness tied to the key by a Merkle path to the table's signed
+                // root. The key's bits are the path, so a key below 2^64 has exactly one leaf.
+                Node::Lookup(t, k) => {
+                    let opening = openings
+                        .next()
+                        .expect("`new` checked one opening per lookup");
+                    let value = witness(&cs, opening.value)?;
+                    enforce_bits(&value, U64_BITS)?;
+                    let siblings = opening
+                        .siblings
+                        .iter()
+                        .map(|&sibling| witness(&cs, sibling))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let (key_bits, _) = var(k).to_bits_le_with_top_bits_zero(STATE_DEPTH)?;
+                    let leaf = hash_var(Domain::StateLeaf, &[&value])?;
+                    root_var(leaf, &key_bits, &siblings)?.enforce_equal(&roots[t as usize])?;
+                    value
+                }
                 Node::In(a, s) => {
                     let product = policy
                         .set(s)

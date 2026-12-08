@@ -347,6 +347,9 @@ impl<'a> Lower<'a> {
                 Val::Bytes(self.push(Node::Bytes(index), span)?)
             }
             ExprKind::Bool(value) => Val::Bool(self.push(Node::Bool(*value), span)?),
+            ExprKind::Index(table, key) if !matches!(key.kind, ExprKind::String(_)) => {
+                self.lookup(span, table, key)?
+            }
             ExprKind::Var(_) | ExprKind::Dot(..) | ExprKind::Index(..) => self.reference(expr)?,
             ExprKind::Arith(op, lhs, rhs) => {
                 let a = self.num(lhs)?;
@@ -383,6 +386,26 @@ impl<'a> Lower<'a> {
         })
     }
 
+    /// `data.<table>[key]`: the value at an integer key of a state table, which the owner
+    /// signs a root of for each epoch.
+    fn lookup(&mut self, span: Span, table: &Expr<'_>, key: &Expr<'_>) -> Result<Val, Error> {
+        let name = match path(table)?[..] {
+            ["data", ref name @ ..] if !name.is_empty() => name.join("."),
+            _ => {
+                return Err(unsupported(
+                    key.span,
+                    "iteration or indexing by a non-string",
+                ));
+            }
+        };
+        let num = self.num(key)?;
+        let key = self.integer(num, key.span)?;
+        let table = self.b.table(&name).map_err(|e| at(span, Kind::Ir(e)))?;
+        Ok(Val::Num(Num::term(
+            self.push(Node::Lookup(table, key), span)?,
+        )))
+    }
+
     fn reference(&mut self, expr: &Expr<'_>) -> Result<Val, Error> {
         let span = expr.span;
         let path = path(expr)?;
@@ -408,7 +431,10 @@ impl<'a> Lower<'a> {
                 Ok(Val::Field(path[1..].join(".")))
             }
             ["input", ..] => Err(unsupported(span, format!("`{}`", path.join(".")))),
-            ["data", ..] => Err(unsupported(span, "a `data` document")),
+            ["data", ..] => Err(unsupported(
+                span,
+                "a `data` document other than a state table lookup",
+            )),
             _ => Err(unsupported(
                 span,
                 format!("the variable or rule `{}`", path.join(".")),
@@ -533,6 +559,7 @@ impl<'a> Lower<'a> {
     fn push(&mut self, node: Node, span: Span) -> Result<NodeId, Error> {
         self.b.push(node).map_err(|e| match e {
             zkopa_ir::Error::TooWide { bits, .. } => at(span, Kind::TooWide(bits)),
+            zkopa_ir::Error::KeyWidth { .. } => at(span, Kind::KeyWidth),
             e => at(span, Kind::Ir(e)),
         })
     }

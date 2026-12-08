@@ -23,7 +23,7 @@ use ark_serialize::CanonicalDeserialize;
 
 pub use crate::{
     bundle::{Bundle, Policy, Profile},
-    feed::FeedUpdate,
+    feed::{FeedUpdate, StateRoot},
     groth16::{PROOF_LEN, PreparedVerifyingKey, Proof, VerifyingKey},
     input::{
         Field, InputMismatch, Issuer, LOGIN_INPUTS, REQUEST_FIXED_INPUTS, Type, Value,
@@ -33,7 +33,7 @@ pub use crate::{
     wire::{DecodeError, SIGNATURE_LEN, attach_signature},
 };
 use crate::{
-    input::request_inputs_encoded,
+    input::{encode_fields, request_inputs_encoded},
     seen::{Login, Logins, Nonces},
     token::Encoded,
     wire::verified_body,
@@ -130,6 +130,8 @@ pub enum Reason {
     SessionExpired,
     #[error("the feed has no revocation root for the token's epoch")]
     RootEpoch,
+    #[error("the feed has no root of a state table the policy reads at the token's epoch")]
+    StateRoot,
     #[error("the revocation tag is revoked")]
     Revoked,
     #[error("the nonce was already used")]
@@ -150,6 +152,7 @@ struct PreparedPolicy {
     /// The decision path, encoded once at load.
     path: Fr,
     layout: Vec<Field>,
+    tables: Vec<String>,
     key: PreparedVerifyingKey,
 }
 
@@ -209,23 +212,31 @@ impl Verifier {
         }
         let policies = policies
             .into_iter()
-            .map(|Policy { path, layout, key }| {
-                let expected = REQUEST_FIXED_INPUTS + layout.len();
-                let actual = key.inputs();
-                if actual != expected {
-                    return Err(BundleError::PolicyInputCount {
-                        policy: path,
-                        expected,
-                        actual,
-                    });
-                }
-                let prepared = PreparedPolicy {
-                    path: encode_bytes(path.as_bytes()),
-                    layout,
-                    key: PreparedVerifyingKey::new(key),
-                };
-                Ok((path, prepared))
-            })
+            .map(
+                |Policy {
+                     path,
+                     layout,
+                     tables,
+                     key,
+                 }| {
+                    let expected = REQUEST_FIXED_INPUTS + tables.len() + layout.len();
+                    let actual = key.inputs();
+                    if actual != expected {
+                        return Err(BundleError::PolicyInputCount {
+                            policy: path,
+                            expected,
+                            actual,
+                        });
+                    }
+                    let prepared = PreparedPolicy {
+                        path: encode_bytes(path.as_bytes()),
+                        layout,
+                        tables,
+                        key: PreparedVerifyingKey::new(key),
+                    };
+                    Ok((path, prepared))
+                },
+            )
             .collect::<Result<_, _>>()?;
 
         Ok(Self {
@@ -296,19 +307,13 @@ impl Verifier {
             .policies
             .get(query.policy)
             .ok_or(Reason::UnknownPolicy)?;
-        let request = request_inputs_encoded(
-            &claims,
-            self.audience,
-            policy.path,
-            &policy.layout,
-            query.input,
-        )
-        .map_err(|_| Reason::InputMismatch)?;
+        let fields =
+            encode_fields(&policy.layout, query.input).map_err(|_| Reason::InputMismatch)?;
         if claims.ts < self.start_ms || claims.ts.abs_diff(now_ms) > self.window_ms {
             return Err(Reason::Timestamp);
         }
 
-        let login = {
+        let (login, request) = {
             let feed = self.feed.load();
             if feed.sequence == 0 || now_ms.saturating_sub(feed.issued_ms) > self.stale_ms {
                 return Err(Reason::StaleFeed);
@@ -325,12 +330,21 @@ impl Verifier {
             if feed.is_revoked(&claims.tag) {
                 return Err(Reason::Revoked);
             }
-            Login {
+            let state_roots = policy
+                .tables
+                .iter()
+                .map(|table| feed.state_root(table, claims.root_epoch))
+                .collect::<Option<Vec<_>>>()
+                .ok_or(Reason::StateRoot)?;
+            let login = Login {
                 revocation_root,
                 epoch: claims.login_epoch,
                 commitment: claims.commitment,
                 tag: claims.tag,
-            }
+            };
+            let request =
+                request_inputs_encoded(&claims, self.audience, policy.path, &state_roots, &fields);
+            (login, request)
         };
         if self.nonces.contains(&claims.nonce) {
             return Err(Reason::Replay);
