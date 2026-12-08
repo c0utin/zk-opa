@@ -275,7 +275,6 @@ fn constructs_outside_the_subset_are_rejected() {
             "input.request.a < 1.5",
             unsupported("a floating-point number"),
         ),
-        ("x := 1", unsupported("assignment or unification")),
         (
             "input.request.a = 1",
             unsupported("assignment or unification"),
@@ -459,4 +458,95 @@ fn syntax_errors_name_their_line_and_column() {
     assert!(matches!(compile(&deep, &schema()), Err(Error::Parse(_))));
     let long = format!("package p\nallow if 0{} > 0\n", " + 1".repeat(100_000));
     assert!(matches!(compile(&long, &schema()), Err(Error::Parse(_))));
+}
+
+#[test]
+fn local_variables_hold_their_value() {
+    let policy = one(r#"
+package transfers.create
+
+allow if {
+    limit := input.subject.income * 3 / 10
+    fee := input.request.amount / 100
+    input.request.amount + fee <= limit
+}
+"#);
+    assert_eq!(layout(&policy), [("request.amount", FieldType::U64)]);
+    let allow = |amount, income| policy.eval(&[Value::U64(amount)], &[income, 0, 0]).unwrap();
+    // A limit of 300 fits 297 plus a fee of 2.97, and not 298 plus 2.98.
+    assert!(allow(297, 1000));
+    assert!(!allow(298, 1000));
+}
+
+#[test]
+fn a_rule_can_use_another_rule() {
+    let source = r#"
+package transfers.create
+
+default allow := false
+
+verified if input.subject.kyc_level >= 2
+
+domestic if input.subject.country == 76
+
+allow if {
+    verified
+    domestic
+    input.request.amount <= 1000
+}
+
+allow if {
+    verified
+    not domestic
+    input.request.amount <= 100
+}
+"#;
+    let policies = compile(source, &schema()).unwrap();
+    let paths: Vec<_> = policies.iter().map(Policy::path).collect();
+    assert_eq!(
+        paths,
+        [
+            "transfers/create/allow",
+            "transfers/create/verified",
+            "transfers/create/domestic",
+        ]
+    );
+    let allow = |amount, kyc, country| {
+        policies[0]
+            .eval(&[Value::U64(amount)], &[0, kyc, country])
+            .unwrap()
+    };
+    assert!(allow(1000, 2, 76));
+    assert!(!allow(1001, 2, 76));
+    assert!(allow(100, 2, 1));
+    assert!(!allow(101, 2, 1));
+    assert!(!allow(1, 1, 76));
+}
+
+#[test]
+fn a_variable_is_local_to_its_body() {
+    let source = "package p\nallow if { x := 1\n x == 1 }\nallow if { x == 1 }\n";
+    let error = compile(source, &schema()).unwrap_err();
+    assert_eq!(
+        error,
+        Error::At {
+            line: 4,
+            col: 12,
+            kind: Kind::Unsupported("the variable or rule `x`".into()),
+        }
+    );
+}
+
+#[test]
+fn recursive_and_reassigned_rules_are_rejected() {
+    let cycle = "package p\na if b\nb if a\n";
+    assert!(matches!(
+        compile(cycle, &schema()),
+        Err(Error::At { kind: Kind::Recursion(name), .. }) if name == "a"
+    ));
+    let twice = "package p\nallow if { x := 1\n x := 2\n x == 2 }\n";
+    assert!(matches!(
+        compile(twice, &schema()),
+        Err(Error::At { kind: Kind::Reassigned(name), .. }) if name == "x"
+    ));
 }

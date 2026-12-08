@@ -116,6 +116,8 @@ pub(crate) enum ExprKind<'s> {
     /// `value in collection`.
     In(Box<Expr<'s>>, Box<Expr<'s>>),
     Set(Vec<Expr<'s>>),
+    /// `name := value`, a body statement that binds a local variable.
+    Assign(&'s str, Box<Expr<'s>>),
     Unsupported(Construct<'s>),
 }
 
@@ -176,7 +178,7 @@ impl ExprKind<'_> {
             | ExprKind::Bool(_)
             | ExprKind::Var(_)
             | ExprKind::Unsupported(_) => 0,
-            ExprKind::Dot(a, _) | ExprKind::Neg(a) => a.depth,
+            ExprKind::Dot(a, _) | ExprKind::Neg(a) | ExprKind::Assign(_, a) => a.depth,
             ExprKind::Index(a, b)
             | ExprKind::Arith(_, a, b)
             | ExprKind::Compare(_, a, b)
@@ -740,7 +742,16 @@ impl<'s> Parser<'s> {
             lhs.kind,
             ExprKind::Var(_) | ExprKind::Dot(..) | ExprKind::Index(..)
         );
-        if !(reference && (self.eat(Sym::Assign) || self.eat(Sym::Unify))) {
+        if !reference {
+            return Ok(lhs);
+        }
+        if let ExprKind::Var(name) = lhs.kind
+            && self.eat(Sym::Assign)
+        {
+            let value = self.expr()?;
+            return self.node(start, span, ExprKind::Assign(name, Box::new(value)));
+        }
+        if !(self.eat(Sym::Assign) || self.eat(Sym::Unify)) {
             return Ok(lhs);
         }
         self.expr()?;

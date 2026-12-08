@@ -43,7 +43,7 @@ pub fn compile(source: &str, schema: &Schema) -> Result<Vec<Policy>, Error> {
         let policies = decisions
             .iter()
             .map(|decision| {
-                let mut lower = Lower::new(schema, &mut types, &mut unresolved);
+                let mut lower = Lower::new(schema, &decisions, &mut types, &mut unresolved);
                 let root = lower.decision(decision)?;
                 let path = format!("{package}/{}", decision.name);
                 lower.finish(path, root, decision.span)
@@ -97,6 +97,10 @@ pub enum Kind {
     Product,
     #[error("a constant does not fit in {} bits", u64::BITS)]
     Constant,
+    #[error("`{0}` uses itself")]
+    Recursion(String),
+    #[error("`{0}` is assigned twice in one body")]
+    Reassigned(String),
     #[error("`{0}` has a second default")]
     Default(String),
     #[error("the value may need {0} bits, more than {max}", max = zkopa_ir::MAX_BITS)]

@@ -57,6 +57,7 @@ impl Num {
     }
 }
 
+#[derive(Clone)]
 enum Val {
     Num(Num),
     Bool(NodeId),
@@ -79,23 +80,36 @@ impl Val {
 pub(crate) struct Lower<'a> {
     b: Builder,
     schema: &'a Schema,
+    /// Every rule of the module, so a body can use another rule as a condition.
+    decisions: &'a [Decision<'a>],
     /// Field types inferred so far across the whole module.
     types: &'a mut HashMap<String, FieldType>,
     /// The first comparison of two untyped fields in this pass.
     unresolved: &'a mut Option<Error>,
+    /// The local variables of the body being lowered, bound by `name := value`.
+    locals: HashMap<String, Val>,
+    /// Rules already lowered into this policy, so each is constrained once.
+    lowered: HashMap<String, NodeId>,
+    /// The rules being lowered, innermost last, to reject a rule that uses itself.
+    stack: Vec<String>,
 }
 
 impl<'a> Lower<'a> {
     pub fn new(
         schema: &'a Schema,
+        decisions: &'a [Decision<'a>],
         types: &'a mut HashMap<String, FieldType>,
         unresolved: &'a mut Option<Error>,
     ) -> Self {
         Lower {
             b: Builder::new(schema),
             schema,
+            decisions,
             types,
             unresolved,
+            locals: HashMap::new(),
+            lowered: HashMap::new(),
+            stack: Vec::new(),
         }
     }
 
@@ -104,6 +118,24 @@ impl<'a> Lower<'a> {
     }
 
     pub fn decision(&mut self, decision: &Decision<'_>) -> Result<NodeId, Error> {
+        if let Some(&node) = self.lowered.get(decision.name) {
+            return Ok(node);
+        }
+        if self.stack.iter().any(|name| name == decision.name) {
+            return Err(at(decision.span, Kind::Recursion(decision.name.into())));
+        }
+        self.stack.push(decision.name.into());
+        // A rule used inside a body is lowered with its own variables.
+        let outer = std::mem::take(&mut self.locals);
+        let node = self.alternatives(decision);
+        self.locals = outer;
+        self.stack.pop();
+        let node = node?;
+        self.lowered.insert(decision.name.into(), node);
+        Ok(node)
+    }
+
+    fn alternatives(&mut self, decision: &Decision<'_>) -> Result<NodeId, Error> {
         let always = decision
             .always
             .then(|| self.push(Node::Bool(true), decision.span))
@@ -116,11 +148,26 @@ impl<'a> Lower<'a> {
     }
 
     fn query(&mut self, query: &Query<'_>) -> Result<NodeId, Error> {
+        // Variables are local to one body.
+        self.locals.clear();
         let all = query.stmts.iter().try_fold(None, |all, stmt| {
             if let Some(with) = stmt.with {
                 return Err(unsupported(with, "`with`"));
             }
             let node = match &stmt.literal {
+                Literal::Expr(Expr {
+                    kind: ExprKind::Assign(name, value),
+                    span,
+                    ..
+                }) => {
+                    if self.locals.contains_key(*name) {
+                        return Err(at(*span, Kind::Reassigned((*name).into())));
+                    }
+                    let value = self.value(value)?;
+                    self.locals.insert((*name).into(), value);
+                    // A binding holds whenever its value is defined, as every value here is.
+                    self.push(Node::Bool(true), *span)?
+                }
                 Literal::Expr(expr) => self.condition(expr)?,
                 Literal::Not { span, expr } => {
                     let node = self.condition(expr)?;
@@ -330,12 +377,23 @@ impl<'a> Lower<'a> {
             ExprKind::Set(_) | ExprKind::Unsupported(_) => {
                 return Err(unsupported(span, construct(expr)));
             }
+            ExprKind::Assign(..) => {
+                return Err(unsupported(span, "assignment inside an expression"));
+            }
         })
     }
 
     fn reference(&mut self, expr: &Expr<'_>) -> Result<Val, Error> {
         let span = expr.span;
         let path = path(expr)?;
+        if let [name] = path[..] {
+            if let Some(value) = self.locals.get(name) {
+                return Ok(value.clone());
+            }
+            if let Some(decision) = self.decisions.iter().find(|d| d.name == name) {
+                return Ok(Val::Bool(self.decision(decision)?));
+            }
+        }
         match path[..] {
             ["input", "subject", ref name @ ..] if !name.is_empty() => {
                 let name = name.join(".");
