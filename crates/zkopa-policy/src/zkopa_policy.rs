@@ -248,6 +248,7 @@ pub(crate) fn path<'e>(expr: &'e Expr<'_>) -> Result<Vec<&'e str>, Error> {
 pub(crate) fn construct(expr: &Expr<'_>) -> String {
     match &expr.kind {
         ExprKind::Set(_) => "a set outside `in`".into(),
+        ExprKind::Array(_) => "an array outside `in`".into(),
         ExprKind::Unsupported(construct) => construct.to_string(),
         _ => format!("`{}`", expr.text),
     }

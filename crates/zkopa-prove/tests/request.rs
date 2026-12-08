@@ -290,3 +290,30 @@ fn a_lookup_must_open_the_signed_root() {
     // An absent key's leaf is empty, which no value's leaf matches.
     assert!(!satisfied(tree.root(), 9, open(9, 0)));
 }
+
+#[test]
+fn string_and_mixed_membership_match_the_evaluator() {
+    let policies = compile(
+        r#"
+package p
+
+allow if {
+    input.request.currency in {"BRL", "USD"}
+    input.request.amount in [5, input.subject.income]
+}
+"#,
+    );
+    let mut rng = StdRng::seed_from_u64(9);
+    let currencies: [&[u8]; 4] = [b"BRL", b"USD", b"EUR", b""];
+    let cases = (0..200).map(|_| {
+        let income = rng.gen_range(0..8);
+        (
+            vec![
+                Value::Bytes(currencies[rng.gen_range(0..4)]),
+                Value::U64(rng.gen_range(0..8)),
+            ],
+            [income, 0, 0],
+        )
+    });
+    agree(&policies[0], cases.collect::<Vec<_>>());
+}

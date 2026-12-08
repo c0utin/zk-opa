@@ -200,27 +200,37 @@ impl<'a> Lower<'a> {
         }
     }
 
-    /// `value in {…}`, for a set literal of non-negative integers.
+    /// `value in {…}` or `value in […]`. A collection of integer constants is one membership
+    /// gadget; any other is an `or` of equalities, so it may hold strings, booleans and fields.
     fn membership(
         &mut self,
         span: Span,
         value: &Expr<'_>,
         collection: &Expr<'_>,
     ) -> Result<NodeId, Error> {
-        let ExprKind::Set(items) = &collection.kind else {
+        let (ExprKind::Set(items) | ExprKind::Array(items)) = &collection.kind else {
             return Err(unsupported(
                 collection.span,
-                "`in` anything but a set literal",
+                "`in` anything but a set or array literal",
             ));
         };
+        if !items
+            .iter()
+            .all(|item| matches!(item.kind, ExprKind::Number(_)))
+        {
+            return items
+                .iter()
+                .try_fold(None, |any, item| {
+                    let eq = self.equal(item.span, value, item)?;
+                    self.join(Node::Or, any, Some(eq), item.span)
+                })?
+                .map_or_else(|| self.push(Node::Bool(false), span), Ok);
+        }
         let set = items
             .iter()
             .map(|item| {
                 let ExprKind::Number(number) = item.kind else {
-                    return Err(unsupported(
-                        item.span,
-                        "a set element that is not an integer",
-                    ));
+                    unreachable!("every item was checked to be a number");
                 };
                 u64::try_from(integer(number, item.span)?)
                     .map_err(|_| at(item.span, Kind::Subtraction))
@@ -377,7 +387,7 @@ impl<'a> Lower<'a> {
             }
             ExprKind::Neg(inner) => Val::Num(self.num(inner)?.negate()),
             ExprKind::Compare(..) | ExprKind::In(..) => Val::Bool(self.condition(expr)?),
-            ExprKind::Set(_) | ExprKind::Unsupported(_) => {
+            ExprKind::Set(_) | ExprKind::Array(_) | ExprKind::Unsupported(_) => {
                 return Err(unsupported(span, construct(expr)));
             }
             ExprKind::Assign(..) => {

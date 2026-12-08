@@ -292,9 +292,10 @@ fn constructs_outside_the_subset_are_rejected() {
         ("input.request.a % 2 == 0", unsupported("`%`")),
         ("input.request.a == null", unsupported("`null`")),
         (
-            "input.request.a in [1, 2]",
-            unsupported("`in` anything but a set literal"),
+            "input.request.a in input.request.b",
+            unsupported("`in` anything but a set or array literal"),
         ),
+        ("[1] == [1]", unsupported("an array outside `in`")),
         (
             "input.subject.age > 18",
             Kind::UnknownAttribute("age".into()),
@@ -618,4 +619,38 @@ fn state_table_keys_fit_in_64_bits() {
         ),
         "{error:?}"
     );
+}
+
+#[test]
+fn membership_in_strings_arrays_and_fields() {
+    let policy = one(r#"
+package transfers.create
+
+allow if {
+    input.request.currency in {"BRL", "USD"}
+    input.request.amount in [5, 10, input.subject.income]
+}
+"#);
+    assert_eq!(
+        layout(&policy),
+        [
+            ("request.currency", FieldType::Bytes),
+            ("request.amount", FieldType::U64)
+        ]
+    );
+    let allow = |currency: &str, amount, income| {
+        policy
+            .eval(
+                &[Value::Bytes(currency.as_bytes()), Value::U64(amount)],
+                &[income, 0, 0],
+            )
+            .unwrap()
+    };
+    assert!(allow("BRL", 5, 0));
+    assert!(allow("USD", 77, 77));
+    assert!(!allow("EUR", 5, 0));
+    assert!(!allow("BRL", 6, 7));
+    // An empty collection holds nothing.
+    let empty = one("package p\nallow if input.request.a in []\n");
+    assert!(!empty.eval(&[Value::U64(0)], &[0, 0, 0]).unwrap());
 }

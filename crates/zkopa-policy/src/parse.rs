@@ -116,6 +116,7 @@ pub(crate) enum ExprKind<'s> {
     /// `value in collection`.
     In(Box<Expr<'s>>, Box<Expr<'s>>),
     Set(Vec<Expr<'s>>),
+    Array(Vec<Expr<'s>>),
     /// `name := value`, a body statement that binds a local variable.
     Assign(&'s str, Box<Expr<'s>>),
     Unsupported(Construct<'s>),
@@ -143,7 +144,6 @@ pub(crate) enum CmpOp {
 /// An expression outside the subset, kept only to be named in the error.
 pub(crate) enum Construct<'s> {
     Null,
-    Array,
     Object,
     Comprehension,
     /// A call, by the function's name.
@@ -158,7 +158,6 @@ impl fmt::Display for Construct<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Construct::Null => f.write_str("`null`"),
-            Construct::Array => f.write_str("an array"),
             Construct::Object => f.write_str("an object"),
             Construct::Comprehension => f.write_str("a comprehension"),
             Construct::Call(name) => write!(f, "a call to `{name}`"),
@@ -183,7 +182,9 @@ impl ExprKind<'_> {
             | ExprKind::Arith(_, a, b)
             | ExprKind::Compare(_, a, b)
             | ExprKind::In(a, b) => a.depth.max(b.depth),
-            ExprKind::Set(items) => items.iter().map(|item| item.depth).max().unwrap_or(0),
+            ExprKind::Set(items) | ExprKind::Array(items) => {
+                items.iter().map(|item| item.depth).max().unwrap_or(0)
+            }
         }
     }
 }
@@ -895,11 +896,7 @@ impl<'s> Parser<'s> {
                 let inner = self.in_expr()?;
                 return self.node(start, span, ExprKind::Neg(Box::new(inner)));
             }
-            Some(Sym::LBrack) => ExprKind::Unsupported(if self.skip_group()?.pipe {
-                Construct::Comprehension
-            } else {
-                Construct::Array
-            }),
+            Some(Sym::LBrack) => self.brackets()?,
             Some(Sym::LBrace) => self.braces()?,
             _ if self.is_empty_set() => {
                 self.pos += 3;
@@ -940,6 +937,24 @@ impl<'s> Parser<'s> {
             Tok::Ident(word) if !KEYWORDS.contains(word) => ExprKind::Var(word),
             _ => return Err(self.unexpected("an expression")),
         })
+    }
+
+    /// `[` opens an array or a comprehension; only an array is parsed.
+    fn brackets(&mut self) -> Result<ExprKind<'s>, Error> {
+        let open = self.pos;
+        if self.skip_group()?.pipe {
+            return Ok(ExprKind::Unsupported(Construct::Comprehension));
+        }
+        self.pos = open + 1;
+        let mut items = Vec::new();
+        while !self.is(Sym::RBrack) {
+            items.push(self.in_expr()?);
+            if !self.eat(Sym::Comma) {
+                break;
+            }
+        }
+        self.expect(Sym::RBrack)?;
+        Ok(ExprKind::Array(items))
     }
 
     /// `{` opens a set, an object or a comprehension; only a set is parsed.
