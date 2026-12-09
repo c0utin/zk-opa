@@ -14,5 +14,9 @@ doctest = false
 thiserror.workspace = true
 zkopa-ir.workspace = true
 
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true
+
 [lints]
 workspace = true

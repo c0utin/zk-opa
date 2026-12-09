@@ -890,10 +890,10 @@ impl<'s> Parser<'s> {
                 self.expect(Sym::RParen)?;
                 return Ok(inner);
             }
-            // Like OPA, a unary minus takes the whole membership expression after it.
+            // Like OPA, a unary minus takes the one term after it: `-x < 5` is `(0 - x) < 5`.
             Some(Sym::Minus) => {
                 self.bump();
-                let inner = self.in_expr()?;
+                let inner = self.term()?;
                 return self.node(start, span, ExprKind::Neg(Box::new(inner)));
             }
             Some(Sym::LBrack) => self.brackets()?,
