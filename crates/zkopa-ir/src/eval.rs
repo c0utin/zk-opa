@@ -1,19 +1,14 @@
 //! The reference evaluator: what a sound circuit for the policy must compute.
 
-use crate::{Error, FieldType, Node, NodeId, Policy};
+use crate::{
+    Error, FieldType, Policy,
+    backend::{Backend, Slot, interpret},
+};
 
 /// A public input value, in layout order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Value<'a> {
     U64(u64),
-    Bool(bool),
-    Bytes(&'a [u8]),
-}
-
-#[derive(Clone, Copy)]
-enum Slot<'a> {
-    // The type check bounds every integer node by `MAX_BITS` = 128, so `u128` is exact.
-    Int(u128),
     Bool(bool),
     Bytes(&'a [u8]),
 }
@@ -34,7 +29,7 @@ impl Policy {
         &self,
         inputs: &[Value<'_>],
         attributes: &[u64],
-        mut state: impl FnMut(u32, u64) -> Option<u64>,
+        state: impl FnMut(u32, u64) -> Option<u64>,
     ) -> Result<bool, Error> {
         if inputs.len() != self.inputs.len() {
             return Err(Error::InputCount {
@@ -60,61 +55,110 @@ impl Policy {
             // The error owns the name; this is the cold path.
             return Err(Error::InputType(field.name.clone()));
         }
+        interpret(
+            self,
+            &mut Clear {
+                policy: self,
+                inputs,
+                attributes,
+                state,
+            },
+        )
+    }
+}
 
-        // Each slot reads the slots of its operands, which precede it, so the arena fills in
-        // order rather than through an iterator that cannot see what it already produced.
-        let mut slots: Vec<Slot<'_>> = Vec::with_capacity(self.nodes.len());
-        for &node in &self.nodes {
-            let int = |id: NodeId| match slots[id.index()] {
-                Slot::Int(v) => v,
-                _ => unreachable!("the type check makes this operand an integer"),
-            };
-            let boolean = |id: NodeId| match slots[id.index()] {
-                Slot::Bool(v) => v,
-                _ => unreachable!("the type check makes this operand a boolean"),
-            };
-            let slot = match node {
-                Node::Lookup(t, k) => {
-                    // The type check bounds the key by 64 bits.
-                    let key = int(k) as u64;
-                    let value = state(t, key).ok_or_else(|| Error::MissingState {
-                        table: self.tables[t as usize].clone(),
-                        key,
-                    })?;
-                    Slot::Int(value.into())
-                }
-                Node::Int(c) => Slot::Int(c.into()),
-                Node::Bool(b) => Slot::Bool(b),
-                Node::Bytes(b) => Slot::Bytes(self.bytes(b)),
-                Node::Input(k) => match inputs[k as usize] {
-                    Value::U64(v) => Slot::Int(v.into()),
-                    Value::Bool(v) => Slot::Bool(v),
-                    Value::Bytes(v) => Slot::Bytes(v),
-                },
-                Node::Attribute(k) => Slot::Int(attributes[k as usize].into()),
-                Node::Add(a, b) => Slot::Int(int(a) + int(b)),
-                Node::MulConst(a, c) => Slot::Int(int(a) * u128::from(c)),
-                Node::Mod(a, c) => Slot::Int(int(a) % u128::from(c)),
-                Node::Lt(a, b) => Slot::Bool(int(a) < int(b)),
-                Node::Le(a, b) => Slot::Bool(int(a) <= int(b)),
-                Node::Eq(a, b) => Slot::Bool(match (slots[a.index()], slots[b.index()]) {
-                    (Slot::Int(x), Slot::Int(y)) => x == y,
-                    (Slot::Bool(x), Slot::Bool(y)) => x == y,
-                    (Slot::Bytes(x), Slot::Bytes(y)) => x == y,
-                    _ => unreachable!("the type check gives both operands one type"),
-                }),
-                Node::And(a, b) => Slot::Bool(boolean(a) && boolean(b)),
-                Node::Or(a, b) => Slot::Bool(boolean(a) || boolean(b)),
-                Node::Not(a) => Slot::Bool(!boolean(a)),
-                Node::In(a, s) => Slot::Bool(
-                    u64::try_from(int(a)).is_ok_and(|v| self.set(s).binary_search(&v).is_ok()),
-                ),
-            };
-            slots.push(slot);
-        }
-        match slots[self.root.index()] {
-            Slot::Bool(v) => Ok(v),
-            _ => unreachable!("the type check makes the root a boolean"),
-        }
+/// Plain values. The type check bounds every integer node by `MAX_BITS` = 128, so `u128` is
+/// exact.
+struct Clear<'a, S> {
+    policy: &'a Policy,
+    inputs: &'a [Value<'a>],
+    attributes: &'a [u64],
+    state: S,
+}
+
+impl<S: FnMut(u32, u64) -> Option<u64>> Backend for Clear<'_, S> {
+    type Int = u128;
+    type Bool = bool;
+    type Bytes = Vec<u8>;
+    type Error = Error;
+
+    fn int(&mut self, value: u64) -> Result<u128, Error> {
+        Ok(value.into())
+    }
+
+    fn bool(&mut self, value: bool) -> Result<bool, Error> {
+        Ok(value)
+    }
+
+    fn bytes(&mut self, value: &[u8]) -> Result<Vec<u8>, Error> {
+        Ok(value.to_vec())
+    }
+
+    fn input(&mut self, index: u32, _: FieldType) -> Result<Slot<Self>, Error> {
+        // `eval_with` checked that every input has its field's type.
+        Ok(match self.inputs[index as usize] {
+            Value::U64(v) => Slot::Int(v.into()),
+            Value::Bool(v) => Slot::Bool(v),
+            Value::Bytes(v) => Slot::Bytes(v.to_vec()),
+        })
+    }
+
+    fn attribute(&mut self, index: u32) -> Result<u128, Error> {
+        Ok(self.attributes[index as usize].into())
+    }
+
+    fn add(&mut self, a: &u128, b: &u128) -> Result<u128, Error> {
+        Ok(a + b)
+    }
+
+    fn mul_const(&mut self, a: &u128, c: u64) -> Result<u128, Error> {
+        Ok(a * u128::from(c))
+    }
+
+    fn rem(&mut self, a: &u128, _: u32, c: u64) -> Result<u128, Error> {
+        Ok(a % u128::from(c))
+    }
+
+    fn le(&mut self, a: &u128, b: &u128, _: u32, strict: bool) -> Result<bool, Error> {
+        Ok(if strict { a < b } else { a <= b })
+    }
+
+    fn eq_int(&mut self, a: &u128, b: &u128) -> Result<bool, Error> {
+        Ok(a == b)
+    }
+
+    fn eq_bool(&mut self, a: &bool, b: &bool) -> Result<bool, Error> {
+        Ok(a == b)
+    }
+
+    fn eq_bytes(&mut self, a: &Vec<u8>, b: &Vec<u8>) -> Result<bool, Error> {
+        Ok(a == b)
+    }
+
+    fn and(&mut self, a: &bool, b: &bool) -> Result<bool, Error> {
+        Ok(*a && *b)
+    }
+
+    fn or(&mut self, a: &bool, b: &bool) -> Result<bool, Error> {
+        Ok(*a || *b)
+    }
+
+    fn not(&mut self, a: &bool) -> Result<bool, Error> {
+        Ok(!a)
+    }
+
+    fn member(&mut self, a: &u128, set: &[u64]) -> Result<bool, Error> {
+        Ok(u64::try_from(*a).is_ok_and(|v| set.binary_search(&v).is_ok()))
+    }
+
+    fn lookup(&mut self, table: u32, key: &u128) -> Result<u128, Error> {
+        // The type check bounds the key by 64 bits.
+        let key = *key as u64;
+        (self.state)(table, key)
+            .map(u128::from)
+            .ok_or_else(|| Error::MissingState {
+                table: self.policy.tables()[table as usize].clone(),
+                key,
+            })
     }
 }

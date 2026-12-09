@@ -1,21 +1,29 @@
 //! The request proof: made for every request, it opens `C` and checks one compiled policy.
 
 use ark_bn254::Fr;
-use ark_ff::{AdditiveGroup, Field, One, PrimeField, Zero};
+use ark_ff::{AdditiveGroup, One, Zero};
 use ark_r1cs_std::{fields::fp::FpVar, prelude::*};
 use ark_relations::{
     gr1cs::{ConstraintSynthesizer, ConstraintSystemRef, SynthesisError, Variable},
     lc,
 };
-use zkopa_ir::{Node, NodeId, Policy, Type};
+use zkopa_ir::{Backend, FieldType, Node, Policy, Slot, interpret};
 use zkopa_kernel::{REQUEST_FIXED_INPUTS, encode_bytes};
 
 use crate::{
-    Error, U64_BITS, enforce_bits,
-    hash::{Domain, hash_var},
+    Error, U64_BITS,
+    gadgets::{
+        self,
+        bits::range,
+        compare::{le, le_hint},
+        member::{member, member_hint},
+        merkle::open,
+        rem::rem_hint,
+        zero::{eq, eq_hint},
+    },
     input,
     issuer::commitment_var,
-    tree::{STATE_DEPTH, root_var},
+    tree::STATE_DEPTH,
     witness,
 };
 
@@ -101,7 +109,6 @@ impl ConstraintSynthesizer<Fr> for RequestCircuit<'_> {
             .collect::<Result<Vec<_>, _>>()?;
         let (fixed, rest) = public.split_at(REQUEST_FIXED_INPUTS);
         let (roots, fields) = rest.split_at(self.policy.tables().len());
-        let mut openings = self.openings.iter();
         let attributes = self
             .attributes
             .iter()
@@ -110,133 +117,141 @@ impl ConstraintSynthesizer<Fr> for RequestCircuit<'_> {
         let blinding = witness(&cs, self.blinding)?;
         commitment_var(&attributes, &blinding)?.enforce_equal(&fixed[0])?;
 
-        // One variable per node. A boolean node is a field element known to be 0 or 1: the
-        // inputs are (the kernel encodes `bool` as 0/1), and every gate below keeps it so. That
-        // makes `not` free and `and`, `or` and boolean equality one product each.
-        let policy = self.policy;
-        let width = |id: NodeId| match policy.types()[id.index()] {
-            Type::Int { bits } => bits as usize,
-            _ => unreachable!("the type check makes this operand an integer"),
+        let mut backend = R1cs {
+            cs: cs.clone(),
+            fields,
+            roots,
+            attributes: &attributes,
+            openings: self.openings.iter(),
         };
-        let mut vars: Vec<FpVar<Fr>> = Vec::with_capacity(policy.nodes().len());
-        for &node in policy.nodes() {
-            let var = |id: NodeId| &vars[id.index()];
-            let value = match node {
-                Node::Int(c) => FpVar::Constant(Fr::from(c)),
-                Node::Bool(b) => FpVar::Constant(Fr::from(b)),
-                Node::Bytes(i) => FpVar::Constant(encode_bytes(policy.bytes(i))),
-                // Inputs are below 2^64 or 0/1 because the kernel encodes them so. The handle
-                // is cloned because the field's variable is also the node's.
-                Node::Input(k) => fields[k as usize].clone(),
-                // Nodes are shared, so each attribute is range-checked once, and only if the
-                // policy reads it.
-                Node::Attribute(k) => {
-                    let attribute = &attributes[k as usize];
-                    enforce_bits(attribute, U64_BITS)?;
-                    attribute.clone()
-                }
-                Node::Add(a, b) => var(a) + var(b),
-                Node::MulConst(a, c) => var(a) * Fr::from(c),
-                // `a = q·c + r` with `r < c` and `q` as wide as `a`: over the integers that
-                // split is unique, and `q·c + r < 2^192` cannot wrap around the field.
-                Node::Mod(a, c) => {
-                    let value = |v: &FpVar<Fr>| {
-                        v.value().map(|x| {
-                            let x: u128 = x.into_bigint().0[..2]
-                                .iter()
-                                .rev()
-                                .fold(0, |acc, &limb| (acc << 64) | u128::from(limb));
-                            (x / u128::from(c), x % u128::from(c))
-                        })
-                    };
-                    let split = value(var(a));
-                    let q = FpVar::new_witness(cs.clone(), || {
-                        split
-                            .map(|(q, _)| Fr::from(q))
-                            .map_err(|_| SynthesisError::AssignmentMissing)
-                    })?;
-                    let r = FpVar::new_witness(cs.clone(), || {
-                        split
-                            .map(|(_, r)| Fr::from(r))
-                            .map_err(|_| SynthesisError::AssignmentMissing)
-                    })?;
-                    enforce_bits(&q, width(a))?;
-                    let r_bits = 64 - (c - 1).leading_zeros() as usize;
-                    enforce_bits(&r, r_bits)?;
-                    is_le(&r, &FpVar::Constant(Fr::from(c - 1)), r_bits, false)?
-                        .enforce_equal(&FpVar::Constant(Fr::one()))?;
-                    (&q * Fr::from(c) + &r).enforce_equal(var(a))?;
-                    r
-                }
-                Node::Lt(a, b) => is_le(var(a), var(b), width(a).max(width(b)), true)?,
-                Node::Le(a, b) => is_le(var(a), var(b), width(a).max(width(b)), false)?,
-                Node::Eq(a, b) => match policy.types()[a.index()] {
-                    // 1 - a - b + 2ab is 1 exactly when two bits agree.
-                    Type::Bool => (var(a) * var(b)).double()? - var(a) - var(b) + Fr::one(),
-                    // Integers below 2^128 and 248-bit hashes are equal as integers exactly
-                    // when they are equal in the field.
-                    _ => var(a).is_eq(var(b))?.into(),
-                },
-                Node::And(a, b) => var(a) * var(b),
-                Node::Or(a, b) => var(a) + var(b) - var(a) * var(b),
-                Node::Not(a) => FpVar::Constant(Fr::one()) - var(a),
-                // The product of `x - s` is 0 exactly when `x` is in the set: each factor is
-                // a difference of integers below 2^128, so none wraps to 0.
-                // The value is a witness tied to the key by a Merkle path to the table's signed
-                // root. The key's bits are the path, so a key below 2^64 has exactly one leaf.
-                Node::Lookup(t, k) => {
-                    let opening = openings
-                        .next()
-                        .expect("`new` checked one opening per lookup");
-                    let value = witness(&cs, opening.value)?;
-                    enforce_bits(&value, U64_BITS)?;
-                    let siblings = opening
-                        .siblings
-                        .iter()
-                        .map(|&sibling| witness(&cs, sibling))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    let (key_bits, _) = var(k).to_bits_le_with_top_bits_zero(STATE_DEPTH)?;
-                    let leaf = hash_var(Domain::StateLeaf, &[&value])?;
-                    root_var(leaf, &key_bits, &siblings)?.enforce_equal(&roots[t as usize])?;
-                    value
-                }
-                Node::In(a, s) => {
-                    let product = policy
-                        .set(s)
-                        .iter()
-                        .fold(FpVar::Constant(Fr::one()), |product, &member| {
-                            product * (var(a) - Fr::from(member))
-                        });
-                    product.is_zero()?.into()
-                }
-            };
-            vars.push(value);
-        }
-        match &vars[policy.root().index()] {
+        match interpret(self.policy, &mut backend)? {
             // `enforce_equal` adds nothing for two constants, so a constant false root needs a
             // constraint no assignment satisfies: 0 · 0 = 1.
             FpVar::Constant(root) if root.is_zero() => {
                 cs.enforce_r1cs_constraint(|| lc!(), || lc!(), || Variable::One.into())
             }
-            root => root.enforce_equal(&FpVar::Constant(Fr::one())),
+            root => root.enforce_equal(&FpVar::one()),
         }
     }
 }
 
-/// `a < b` when `strict`, else `a <= b`, for `a` and `b` below `2^bits`.
-///
-/// `b - a - strict + 2^bits` lies in `[0, 2^(bits + 1))` with no wrap around the field, and its
-/// bit `bits` is set exactly when `b - a - strict >= 0`. Decomposing it into `bits + 1` bits is
-/// the range check on the gap; the decomposition is unique because `2^129` is far below the
-/// modulus.
-fn is_le(
-    a: &FpVar<Fr>,
-    b: &FpVar<Fr>,
-    bits: usize,
-    strict: bool,
-) -> Result<FpVar<Fr>, SynthesisError> {
-    debug_assert!(bits <= zkopa_ir::MAX_BITS as usize);
-    let offset = Fr::from(2u64).pow([bits as u64]) - Fr::from(strict);
-    let (mut gap, _) = (b - a + offset).to_bits_le_with_top_bits_zero(bits + 1)?;
-    Ok(gap.swap_remove(bits).into())
+/// Builds each node's constraints with the gadgets. A boolean is a field element known to be
+/// 0 or 1: the inputs are (the kernel encodes `bool` as 0/1), and every operation keeps it so.
+/// That makes `not` free and `and`, `or` and boolean equality one product each.
+struct R1cs<'c> {
+    cs: ConstraintSystemRef<Fr>,
+    /// The `input` fields, below 2^64 or 0/1 because the kernel encodes them so.
+    fields: &'c [FpVar<Fr>],
+    /// The signed root of each state table the policy reads.
+    roots: &'c [FpVar<Fr>],
+    attributes: &'c [FpVar<Fr>],
+    openings: std::slice::Iter<'c, Opening>,
+}
+
+impl Backend for R1cs<'_> {
+    type Int = FpVar<Fr>;
+    type Bool = FpVar<Fr>;
+    type Bytes = FpVar<Fr>;
+    type Error = SynthesisError;
+
+    fn int(&mut self, value: u64) -> Result<FpVar<Fr>, SynthesisError> {
+        Ok(FpVar::Constant(Fr::from(value)))
+    }
+
+    fn bool(&mut self, value: bool) -> Result<FpVar<Fr>, SynthesisError> {
+        Ok(FpVar::Constant(Fr::from(value)))
+    }
+
+    fn bytes(&mut self, value: &[u8]) -> Result<FpVar<Fr>, SynthesisError> {
+        Ok(FpVar::Constant(encode_bytes(value)))
+    }
+
+    fn input(&mut self, index: u32, ty: FieldType) -> Result<Slot<Self>, SynthesisError> {
+        let field = self.fields[index as usize].clone();
+        Ok(match ty {
+            FieldType::U64 => Slot::Int(field),
+            FieldType::Bool => Slot::Bool(field),
+            FieldType::Bytes => Slot::Bytes(field),
+        })
+    }
+
+    fn attribute(&mut self, index: u32) -> Result<FpVar<Fr>, SynthesisError> {
+        // Nodes are shared, so each attribute is read, and range-checked, at most once.
+        let attribute = self.attributes[index as usize].clone();
+        range(&attribute, U64_BITS)?;
+        Ok(attribute)
+    }
+
+    fn add(&mut self, a: &FpVar<Fr>, b: &FpVar<Fr>) -> Result<FpVar<Fr>, SynthesisError> {
+        Ok(a + b)
+    }
+
+    fn mul_const(&mut self, a: &FpVar<Fr>, c: u64) -> Result<FpVar<Fr>, SynthesisError> {
+        Ok(a * Fr::from(c))
+    }
+
+    fn rem(&mut self, a: &FpVar<Fr>, bits: u32, c: u64) -> Result<FpVar<Fr>, SynthesisError> {
+        gadgets::rem::rem(a, bits as usize, c, || Ok(rem_hint(a.value()?, c)))
+    }
+
+    fn le(
+        &mut self,
+        a: &FpVar<Fr>,
+        b: &FpVar<Fr>,
+        bits: u32,
+        strict: bool,
+    ) -> Result<FpVar<Fr>, SynthesisError> {
+        let bits = bits as usize;
+        le(a, b, bits, strict, || {
+            Ok(le_hint(a.value()?, b.value()?, bits, strict))
+        })
+        .map(Into::into)
+    }
+
+    fn eq_int(&mut self, a: &FpVar<Fr>, b: &FpVar<Fr>) -> Result<FpVar<Fr>, SynthesisError> {
+        // Integers below 2^128 are equal as integers exactly when they are equal in the field.
+        eq(a, b, || Ok(eq_hint(a.value()?, b.value()?))).map(Into::into)
+    }
+
+    fn eq_bool(&mut self, a: &FpVar<Fr>, b: &FpVar<Fr>) -> Result<FpVar<Fr>, SynthesisError> {
+        // 1 - a - b + 2ab is 1 exactly when two bits agree.
+        Ok((a * b).double()? - a - b + Fr::one())
+    }
+
+    fn eq_bytes(&mut self, a: &FpVar<Fr>, b: &FpVar<Fr>) -> Result<FpVar<Fr>, SynthesisError> {
+        // Two 248-bit hashes are equal as integers exactly when they are equal in the field.
+        self.eq_int(a, b)
+    }
+
+    fn and(&mut self, a: &FpVar<Fr>, b: &FpVar<Fr>) -> Result<FpVar<Fr>, SynthesisError> {
+        Ok(a * b)
+    }
+
+    fn or(&mut self, a: &FpVar<Fr>, b: &FpVar<Fr>) -> Result<FpVar<Fr>, SynthesisError> {
+        Ok(a + b - a * b)
+    }
+
+    fn not(&mut self, a: &FpVar<Fr>) -> Result<FpVar<Fr>, SynthesisError> {
+        Ok(FpVar::one() - a)
+    }
+
+    fn member(&mut self, a: &FpVar<Fr>, set: &[u64]) -> Result<FpVar<Fr>, SynthesisError> {
+        member(a, set, || Ok(member_hint(a.value()?, set))).map(Into::into)
+    }
+
+    fn lookup(&mut self, table: u32, key: &FpVar<Fr>) -> Result<FpVar<Fr>, SynthesisError> {
+        let opening = self
+            .openings
+            .next()
+            .expect("`new` checked one opening per lookup");
+        let value = witness(&self.cs, opening.value)?;
+        range(&value, U64_BITS)?;
+        let siblings = opening
+            .siblings
+            .iter()
+            .map(|&sibling| witness(&self.cs, sibling))
+            .collect::<Result<Vec<_>, _>>()?;
+        open(key, &value, &siblings, &self.roots[table as usize])?;
+        Ok(value)
+    }
 }

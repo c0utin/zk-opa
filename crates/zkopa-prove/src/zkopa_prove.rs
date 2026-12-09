@@ -7,6 +7,7 @@
 //! returns the kernel's [`Token`]. Randomness is always an argument, so the crate never reads
 //! OS entropy and builds for WebAssembly.
 
+pub mod gadgets;
 mod hash;
 mod issuer;
 mod login;
@@ -543,9 +544,4 @@ fn witness(
     value: impl Into<Fr>,
 ) -> Result<FpVar<Fr>, SynthesisError> {
     FpVar::new_witness(cs.clone(), || Ok(value.into()))
-}
-
-/// Enforces `x < 2^bits`.
-fn enforce_bits(x: &FpVar<Fr>, bits: usize) -> Result<(), SynthesisError> {
-    x.to_bits_le_with_top_bits_zero(bits).map(drop)
 }

@@ -7,7 +7,9 @@ use ark_relations::gr1cs::{ConstraintSynthesizer, ConstraintSystemRef, Synthesis
 use zkopa_kernel::Issuer;
 
 use crate::{
-    U64_BITS, enforce_bits, input,
+    U64_BITS,
+    gadgets::bits::{bits_hint, decompose, range},
+    input,
     issuer::{
         SignedCredential, commitment, commitment_var, digest_var, revocation_tag,
         revocation_tag_var, signature_var, verify_var,
@@ -89,12 +91,12 @@ impl ConstraintSynthesizer<Fr> for LoginCircuit<'_> {
 
         // 2. The leaf at the credential's id is 0. Splitting the id into exactly `DEPTH` bits
         //    also ties the path to the id.
-        let (id_bits, _) = id.to_bits_le_with_top_bits_zero(DEPTH)?;
+        let id_bits = decompose(&id, DEPTH, || Ok(bits_hint(id.value()?, DEPTH)))?;
         root_var(FpVar::zero(), &id_bits, &siblings)?.enforce_equal(&revocation_root)?;
 
         // 3. `epoch < exp`: both below 2^64 (`epoch` is a u64 from the verifier), so
         //    `exp - epoch - 1` fits in 64 bits exactly when it did not wrap around the field.
-        enforce_bits(&(&exp - &epoch - Fr::from(1u64)), U64_BITS)?;
+        range(&(&exp - &epoch - Fr::from(1u64)), U64_BITS)?;
 
         // 4. and 5.
         commitment_var(&attributes, &blinding)?.enforce_equal(&commitment)?;

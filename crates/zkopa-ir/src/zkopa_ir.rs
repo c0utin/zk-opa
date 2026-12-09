@@ -6,9 +6,11 @@
 //! upper bound in bits, at most [`MAX_BITS`], which is what makes range-checked comparisons
 //! sound in a field of about 254 bits.
 
+mod backend;
 mod codec;
 mod eval;
 
+pub use backend::{Backend, Slot, interpret};
 pub use eval::Value;
 
 use std::collections::HashMap;
