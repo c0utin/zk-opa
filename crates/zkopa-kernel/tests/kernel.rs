@@ -15,7 +15,7 @@ use zkopa_kernel::{
     Bundle, BundleError, Claims, Decision, DecodeError, FeedError, FeedUpdate, Field, Issuer,
     LOGIN_INPUTS, PROOF_LEN, Policy, PreparedVerifyingKey, Profile, Proof, Query, Reason,
     TOKEN_LEN, Token, Type, Value, Verifier, VerifyingKey, attach_signature, login_inputs,
-    request_inputs,
+    request_input_len, request_inputs,
 };
 
 const START: u64 = 1_700_000_000_000;
@@ -67,7 +67,7 @@ static KEYS: LazyLock<Keys> = LazyLock::new(|| {
     };
     Keys {
         login: setup(LOGIN_INPUTS),
-        request: setup(6 + INPUT.len()),
+        request: setup(request_input_len(0, INPUT.len())),
     }
 });
 
@@ -273,7 +273,26 @@ fn input_values_and_their_order_are_bound() {
             denied(Reason::BadRequestProof)
         );
     }
+    // Leaving a field out is another request too, and the field's value then encodes as 0.
+    let [to, amount, _, urgent] = INPUT;
+    let zero_fee = [to, amount, ("request.fee", Value::U64(0)), urgent];
+    let no_fee = [to, amount, urgent];
+    for input in [&no_fee[..], &zero_fee[..]] {
+        assert_eq!(
+            decide_at(&verifier, NOW, PATH, input, &token),
+            denied(Reason::BadRequestProof)
+        );
+    }
     assert!(matches!(decide(&verifier, &token), Decision::Allow(_)));
+    let without = prove(claims(2), AUDIENCE, PATH, &no_fee).encode();
+    assert_eq!(
+        decide_at(&verifier, NOW, PATH, &zero_fee, &without),
+        denied(Reason::BadRequestProof)
+    );
+    assert!(matches!(
+        decide_at(&verifier, NOW, PATH, &no_fee, &without),
+        Decision::Allow(_)
+    ));
 }
 
 #[test]
@@ -283,13 +302,11 @@ fn input_not_matching_the_layout_denies_before_any_proof() {
     let mut bytes = token(claims(1));
     bytes[TOKEN_LEN - PROOF_LEN..].fill(0);
     let [to, amount, fee, urgent] = INPUT;
-    let missing = [to, amount, fee];
     let extra = [to, amount, fee, urgent, ("request.memo", Value::U64(0))];
     let wrong_type = [to, ("request.amount", Value::Bool(true)), fee, urgent];
     let duplicate = [to, amount, amount, urgent];
     let duplicate_extra = [to, amount, amount, fee, urgent];
-    let inputs: [&[(&str, Value<'_>)]; 5] =
-        [&missing, &extra, &wrong_type, &duplicate, &duplicate_extra];
+    let inputs: [&[(&str, Value<'_>)]; 4] = [&extra, &wrong_type, &duplicate, &duplicate_extra];
     for input in inputs {
         assert_eq!(
             decide_at(&verifier, NOW, PATH, input, &bytes),
@@ -604,7 +621,7 @@ fn bundle_keys_must_take_exactly_the_inputs_the_kernel_supplies() {
         Verifier::new(START, &root_key(), AUDIENCE, &sign(short_policy.encode())).err(),
         Some(BundleError::PolicyInputCount {
             policy: OTHER_PATH.to_owned(),
-            expected: 10,
+            expected: request_input_len(0, INPUT.len()),
             actual: LOGIN_INPUTS,
         })
     );
@@ -615,7 +632,7 @@ fn bundle_keys_must_take_exactly_the_inputs_the_kernel_supplies() {
         Verifier::new(START, &root_key(), AUDIENCE, &sign(long_login.encode())).err(),
         Some(BundleError::LoginInputCount {
             expected: LOGIN_INPUTS,
-            actual: 10,
+            actual: request_input_len(0, INPUT.len()),
         })
     );
 }

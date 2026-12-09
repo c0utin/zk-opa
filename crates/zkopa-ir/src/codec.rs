@@ -31,11 +31,12 @@ enum NodeKind {
     In = 13,
     Lookup = 14,
     Mod = 15,
+    Defined = 16,
 }
 
 impl NodeKind {
     /// Every kind, at the index of its tag.
-    const ALL: [NodeKind; 16] = [
+    const ALL: [NodeKind; 17] = [
         NodeKind::Int,
         NodeKind::Bool,
         NodeKind::Bytes,
@@ -52,6 +53,7 @@ impl NodeKind {
         NodeKind::In,
         NodeKind::Lookup,
         NodeKind::Mod,
+        NodeKind::Defined,
     ];
 }
 
@@ -189,6 +191,7 @@ fn put_node(out: &mut Vec<u8>, node: Node) {
         Node::And(x, y) => (NodeKind::And, x.0.into(), Some(y.0.into())),
         Node::Or(x, y) => (NodeKind::Or, x.0.into(), Some(y.0.into())),
         Node::Not(x) => (NodeKind::Not, x.0.into(), None),
+        Node::Defined(x) => (NodeKind::Defined, x.0.into(), None),
         Node::In(x, s) => (NodeKind::In, x.0.into(), Some(s.into())),
         Node::Lookup(t, k) => (NodeKind::Lookup, t.into(), Some(k.0.into())),
     };
@@ -285,6 +288,7 @@ impl<'a> Reader<'a> {
             NodeKind::And => Node::And(self.node()?, self.node()?),
             NodeKind::Or => Node::Or(self.node()?, self.node()?),
             NodeKind::Not => Node::Not(self.node()?),
+            NodeKind::Defined => Node::Defined(self.node()?),
             NodeKind::In => Node::In(self.node()?, self.u32()?),
             NodeKind::Lookup => Node::Lookup(self.u32()?, self.node()?),
         })

@@ -67,8 +67,8 @@ pub enum Error {
     Denied,
     #[error("no state is given for table {0}")]
     MissingTable(String),
-    #[error("state table {table} has no value at key {key}")]
-    MissingState { table: String, key: u64 },
+    #[error("{policy} has {fields} fields, more than {}", zkopa_kernel::MAX_FIELDS)]
+    TooManyFields { policy: String, fields: usize },
     #[error("constraint synthesis failed: {0}")]
     Synthesis(#[from] SynthesisError),
 }
@@ -142,11 +142,10 @@ pub fn setup(
         .into_iter()
         .map(|policy| {
             let layout = layout(&policy);
-            let public =
-                vec![
-                    Fr::from(0);
-                    zkopa_kernel::REQUEST_FIXED_INPUTS + policy.tables().len() + layout.len()
-                ];
+            let public = vec![
+                Fr::from(0);
+                zkopa_kernel::request_input_len(policy.tables().len(), layout.len())
+            ];
             let zeros = vec![0; attributes];
             let openings = vec![Opening::BLANK; lookups(&policy)];
             let circuit = RequestCircuit::new(&policy, &public, &zeros, Fr::from(0), &openings)?;
@@ -222,6 +221,12 @@ fn check_policy(policy: &Policy, attributes: usize) -> Result<(), Error> {
         return Err(Error::Schema {
             expected: attributes,
             actual: policy.attributes() as usize,
+        });
+    }
+    if policy.inputs().len() > zkopa_kernel::MAX_FIELDS {
+        return Err(Error::TooManyFields {
+            policy: policy.path().to_owned(),
+            fields: policy.inputs().len(),
         });
     }
     Ok(())
@@ -409,16 +414,18 @@ impl Prover {
         )
         .map_err(|_| Error::InputMismatch)?;
 
-        // `request_inputs` accepted the input, so every layout name has exactly one entry
-        // of its type.
-        let values: Vec<zkopa_ir::Value<'_>> = prepared
+        // `request_inputs` accepted the input, so every layout name has at most one entry, of
+        // its type.
+        let values: Vec<Option<zkopa_ir::Value<'_>>> = prepared
             .layout
             .iter()
-            .filter_map(|field| request.input.iter().find(|(name, _)| *name == field.name))
-            .map(|&(_, value)| match value {
-                Value::U64(v) => zkopa_ir::Value::U64(v),
-                Value::Bool(v) => zkopa_ir::Value::Bool(v),
-                Value::Bytes(v) => zkopa_ir::Value::Bytes(v),
+            .map(|field| {
+                let (_, value) = request.input.iter().find(|(name, _)| *name == field.name)?;
+                Some(match *value {
+                    Value::U64(v) => zkopa_ir::Value::U64(v),
+                    Value::Bool(v) => zkopa_ir::Value::Bool(v),
+                    Value::Bytes(v) => zkopa_ir::Value::Bytes(v),
+                })
             })
             .collect();
         let attributes = &session.credential.credential.attributes;
@@ -428,19 +435,16 @@ impl Prover {
             .policy
             .eval_with(&values, attributes, |table, key| {
                 let tree = tables[table as usize];
-                let value = tree.get(key)?;
+                let value = tree.get(key);
                 openings.push(Opening {
                     value,
                     siblings: tree.siblings(key),
                 });
-                Some(value)
+                value
             });
         match allowed {
             Ok(true) => {}
             Ok(false) => return Err(Error::Denied),
-            Err(zkopa_ir::Error::MissingState { table, key }) => {
-                return Err(Error::MissingState { table, key });
-            }
             Err(_) => return Err(Error::InputMismatch),
         }
 

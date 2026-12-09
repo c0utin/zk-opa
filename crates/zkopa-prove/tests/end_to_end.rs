@@ -129,8 +129,14 @@ fn the_kernel_allows_an_honest_request_and_denies_changes_and_revocation() {
         prover.prove(&session, request(2, &too_much), &mut rng),
         Err(Error::Denied)
     ));
+    // A missing amount is undefined, as in OPA, so the rule does not hold.
     assert!(matches!(
         prover.prove(&session, request(2, &input[..1]), &mut rng),
+        Err(Error::Denied)
+    ));
+    let extra = [input[0], input[1], ("request.memo", Value::U64(0))];
+    assert!(matches!(
+        prover.prove(&session, request(2, &extra), &mut rng),
         Err(Error::InputMismatch)
     ));
     assert!(matches!(
@@ -319,10 +325,7 @@ allow if {
         prove(3, &input(3, 501), &state),
         Err(Error::Denied)
     ));
-    assert!(matches!(
-        prove(4, &input(5, 1), &state),
-        Err(Error::MissingState { key: 5, .. })
-    ));
+    assert!(matches!(prove(4, &input(5, 1), &state), Err(Error::Denied)));
     assert!(matches!(
         prove(5, &input(3, 1), &[]),
         Err(Error::MissingTable(_))

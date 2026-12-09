@@ -2,7 +2,7 @@
 
 use crate::{
     groth16::VerifyingKey,
-    input::{Field, Issuer, Type},
+    input::{Field, Issuer, MAX_FIELDS, Type},
     wire::{DecodeError, Magic, Reader, Writer},
 };
 
@@ -114,6 +114,9 @@ impl Bundle {
                     .collect::<Result<Vec<_>, DecodeError>>()?;
                 if has_duplicate(&layout, |field| &field.name) {
                     return Err(DecodeError::Duplicate);
+                }
+                if layout.len() > MAX_FIELDS {
+                    return Err(DecodeError::Invalid);
                 }
                 let tables = (0..reader.count()?)
                     .map(|_| Ok(reader.str()?.to_owned()))

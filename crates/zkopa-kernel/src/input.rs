@@ -4,7 +4,7 @@
 //! value, `u64` and `bool` map to the integer itself, and `bytes` map to a 248-bit hash.
 
 use ark_bn254::Fr;
-use ark_ff::PrimeField;
+use ark_ff::{AdditiveGroup, PrimeField};
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -15,8 +15,18 @@ use crate::{
 /// The number of public inputs of every login proof.
 pub const LOGIN_INPUTS: usize = 6;
 
-/// The number of public inputs of a request proof before its `input` fields.
+/// The number of public inputs every request proof starts with.
 pub const REQUEST_FIXED_INPUTS: usize = 6;
+
+/// The most fields a layout may have: the presence mask holds one bit per field and must stay
+/// below `2^248`, like every other encoded value.
+pub const MAX_FIELDS: usize = 248;
+
+/// The number of public inputs of a request proof for a policy that reads `tables` state tables
+/// and has `fields` fields: the fixed ones, the table roots, the presence mask, the fields.
+pub fn request_input_len(tables: usize, fields: usize) -> usize {
+    REQUEST_FIXED_INPUTS + tables + 1 + fields
+}
 
 /// The type of one `input` field. The discriminant is its tag in a bundle.
 #[repr(u8)]
@@ -112,10 +122,12 @@ pub fn login_inputs(issuer: Issuer, revocation_root: Fr, claims: &Claims) -> [Fr
 }
 
 /// The request proof's public inputs: `C`, audience, decision path, ts, nonce, root epoch, the
-/// root of each state table the policy reads at the root epoch, then the `input` fields in
-/// layout order.
+/// root of each state table the policy reads at the root epoch, the presence mask, then the
+/// `input` fields in layout order.
 ///
-/// Every layout field must appear in `input` exactly once with its type, and nothing else may.
+/// A layout field may be left out of `input`, as a Rego `input` may lack a key: the mask has
+/// bit `i` set when field `i` is supplied, and a missing field encodes as 0. A supplied field
+/// must have its type and appear once, and a name outside the layout is a mismatch.
 pub fn request_inputs(
     claims: &Claims,
     audience: &str,
@@ -134,26 +146,44 @@ pub fn request_inputs(
     ))
 }
 
-/// The `input` fields in layout order, encoded.
+/// The `input` fields encoded: the presence mask, then each field in layout order.
+pub(crate) struct Fields {
+    mask: Fr,
+    values: Vec<Fr>,
+}
+
 pub(crate) fn encode_fields(
     layout: &[Field],
     input: &[(&str, Value<'_>)],
-) -> Result<Vec<Fr>, InputMismatch> {
-    // Layout names are distinct (checked when the bundle is decoded). With equal lengths and each
-    // layout name matched by exactly one entry, every entry is used once: none is extra.
-    if input.len() != layout.len() {
+) -> Result<Fields, InputMismatch> {
+    // Layout names are distinct (checked when the bundle is decoded), so an entry that names no
+    // layout field, or the same one as another entry, is the only way to be extra.
+    let known = |(name, _): &&(&str, Value<'_>)| layout.iter().any(|f| f.name == *name);
+    let distinct = input
+        .iter()
+        .enumerate()
+        .all(|(i, (name, _))| input[..i].iter().all(|(other, _)| other != name));
+    if !(input.iter().all(|entry| known(&entry)) && distinct) {
         return Err(InputMismatch);
     }
-    layout
+    let mut mask = Fr::from(0u64);
+    let mut bit = Fr::from(1u64);
+    let values = layout
         .iter()
         .map(|field| {
-            let mut matches = input.iter().filter(|(name, _)| *name == field.name);
-            match (matches.next(), matches.next()) {
-                (Some((_, value)), None) if value.ty() == field.ty => Ok(value.encode()),
-                _ => Err(InputMismatch),
-            }
+            let value = match input.iter().find(|(name, _)| *name == field.name) {
+                Some((_, value)) if value.ty() != field.ty => return Err(InputMismatch),
+                Some((_, value)) => {
+                    mask += bit;
+                    value.encode()
+                }
+                None => Fr::from(0u64),
+            };
+            bit.double_in_place();
+            Ok(value)
         })
-        .collect()
+        .collect::<Result<_, _>>()?;
+    Ok(Fields { mask, values })
 }
 
 /// `request_inputs` with the audience and decision path already encoded, so the verifier hashes
@@ -163,9 +193,9 @@ pub(crate) fn request_inputs_encoded(
     audience: Fr,
     policy: Fr,
     state_roots: &[Fr],
-    fields: &[Fr],
+    fields: &Fields,
 ) -> Vec<Fr> {
-    let mut inputs = Vec::with_capacity(REQUEST_FIXED_INPUTS + state_roots.len() + fields.len());
+    let mut inputs = Vec::with_capacity(request_input_len(state_roots.len(), fields.values.len()));
     inputs.extend([
         claims.commitment,
         audience,
@@ -175,6 +205,7 @@ pub(crate) fn request_inputs_encoded(
         Fr::from(claims.root_epoch),
     ]);
     inputs.extend_from_slice(state_roots);
-    inputs.extend_from_slice(fields);
+    inputs.push(fields.mask);
+    inputs.extend_from_slice(&fields.values);
     inputs
 }

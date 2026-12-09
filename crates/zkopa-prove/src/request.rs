@@ -8,13 +8,13 @@ use ark_relations::{
     lc,
 };
 use zkopa_ir::{Backend, FieldType, Node, Policy, Slot, interpret};
-use zkopa_kernel::{REQUEST_FIXED_INPUTS, encode_bytes};
+use zkopa_kernel::{REQUEST_FIXED_INPUTS, encode_bytes, request_input_len};
 
 use crate::{
     Error, U64_BITS,
     gadgets::{
         self,
-        bits::range,
+        bits::{bits_hint, decompose, range},
         compare::{le, le_hint},
         member::{member, member_hint},
         merkle::open,
@@ -27,18 +27,18 @@ use crate::{
     witness,
 };
 
-/// What the prover knows about one lookup: the value at the key and the key's siblings in the
-/// table's tree.
+/// What the prover knows about one lookup: the value at the key, `None` when the key holds
+/// none, and the key's siblings in the table's tree.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Opening {
-    pub value: u64,
+    pub value: Option<u64>,
     pub siblings: [Fr; STATE_DEPTH],
 }
 
 impl Opening {
     /// The opening setup builds the circuit with; its values do not matter.
     pub(crate) const BLANK: Self = Self {
-        value: 0,
+        value: None,
         siblings: [Fr::ZERO; STATE_DEPTH],
     };
 }
@@ -46,8 +46,8 @@ impl Opening {
 /// Proves that the attributes committed to in `C` satisfy `policy` for the request's `input`.
 ///
 /// The public inputs are the kernel's request inputs (`zkopa_kernel::request_inputs`): `C`,
-/// audience, decision path, ts, nonce, root epoch, one root per state table, then the `input`
-/// fields in layout order. The audience, path, ts, nonce and root epoch appear in no
+/// audience, decision path, ts, nonce, root epoch, one root per state table, the presence mask
+/// of the `input` fields, then the fields in layout order. The audience, path, ts, nonce and root epoch appear in no
 /// constraint; they are public only to bind the proof.
 #[derive(Clone, Copy, Debug)]
 pub struct RequestCircuit<'a> {
@@ -78,7 +78,7 @@ impl<'a> RequestCircuit<'a> {
         blinding: Fr,
         openings: &'a [Opening],
     ) -> Result<Self, Error> {
-        if public.len() != REQUEST_FIXED_INPUTS + policy.tables().len() + policy.inputs().len() {
+        if public.len() != request_input_len(policy.tables().len(), policy.inputs().len()) {
             return Err(Error::InputMismatch);
         }
         if openings.len() != lookups(policy) {
@@ -108,7 +108,12 @@ impl ConstraintSynthesizer<Fr> for RequestCircuit<'_> {
             .map(|&value| input(&cs, value))
             .collect::<Result<Vec<_>, _>>()?;
         let (fixed, rest) = public.split_at(REQUEST_FIXED_INPUTS);
-        let (roots, fields) = rest.split_at(self.policy.tables().len());
+        let (roots, rest) = rest.split_at(self.policy.tables().len());
+        let (mask, fields) = rest.split_first().expect("`new` checked the input count");
+        // The mask's bits say which fields were supplied. Decomposing it also checks that it
+        // has no bit beyond the layout.
+        let n = fields.len();
+        let present = decompose(mask, n, || Ok(bits_hint(mask.value()?, n)))?;
         let attributes = self
             .attributes
             .iter()
@@ -120,6 +125,7 @@ impl ConstraintSynthesizer<Fr> for RequestCircuit<'_> {
         let mut backend = R1cs {
             cs: cs.clone(),
             fields,
+            present: &present,
             roots,
             attributes: &attributes,
             openings: self.openings.iter(),
@@ -140,8 +146,11 @@ impl ConstraintSynthesizer<Fr> for RequestCircuit<'_> {
 /// That makes `not` free and `and`, `or` and boolean equality one product each.
 struct R1cs<'c> {
     cs: ConstraintSystemRef<Fr>,
-    /// The `input` fields, below 2^64 or 0/1 because the kernel encodes them so.
+    /// The `input` fields, below 2^64 or 0/1 because the kernel encodes them so, and 0 when
+    /// not supplied.
     fields: &'c [FpVar<Fr>],
+    /// Whether each field was supplied, from the presence mask.
+    present: &'c [Boolean<Fr>],
     /// The signed root of each state table the policy reads.
     roots: &'c [FpVar<Fr>],
     attributes: &'c [FpVar<Fr>],
@@ -173,6 +182,10 @@ impl Backend for R1cs<'_> {
             FieldType::Bool => Slot::Bool(field),
             FieldType::Bytes => Slot::Bytes(field),
         })
+    }
+
+    fn input_defined(&mut self, index: u32) -> Result<FpVar<Fr>, SynthesisError> {
+        Ok(self.present[index as usize].clone().into())
     }
 
     fn attribute(&mut self, index: u32) -> Result<FpVar<Fr>, SynthesisError> {
@@ -239,19 +252,24 @@ impl Backend for R1cs<'_> {
         member(a, set, || Ok(member_hint(a.value()?, set))).map(Into::into)
     }
 
-    fn lookup(&mut self, table: u32, key: &FpVar<Fr>) -> Result<FpVar<Fr>, SynthesisError> {
+    fn lookup(
+        &mut self,
+        table: u32,
+        key: &FpVar<Fr>,
+    ) -> Result<(FpVar<Fr>, FpVar<Fr>), SynthesisError> {
         let opening = self
             .openings
             .next()
             .expect("`new` checked one opening per lookup");
-        let value = witness(&self.cs, opening.value)?;
+        let value = witness(&self.cs, opening.value.unwrap_or(0))?;
         range(&value, U64_BITS)?;
+        let holds = Boolean::new_witness(self.cs.clone(), || Ok(opening.value.is_some()))?;
         let siblings = opening
             .siblings
             .iter()
             .map(|&sibling| witness(&self.cs, sibling))
             .collect::<Result<Vec<_>, _>>()?;
-        open(key, &value, &siblings, &self.roots[table as usize])?;
-        Ok(value)
+        open(key, &value, &holds, &siblings, &self.roots[table as usize])?;
+        Ok((value, holds.into()))
     }
 }

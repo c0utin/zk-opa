@@ -22,8 +22,11 @@ pub trait Backend {
     fn int(&mut self, value: u64) -> Result<Self::Int, Self::Error>;
     fn bool(&mut self, value: bool) -> Result<Self::Bool, Self::Error>;
     fn bytes(&mut self, value: &[u8]) -> Result<Self::Bytes, Self::Error>;
-    /// The public input at `index` of the layout, of the field's type.
+    /// The public input at `index` of the layout, of the field's type. When the input was not
+    /// supplied, its value is 0, false or empty, which no defined use reads.
     fn input(&mut self, index: u32, ty: FieldType) -> Result<Slot<Self>, Self::Error>;
+    /// Whether the public input at `index` was supplied.
+    fn input_defined(&mut self, index: u32) -> Result<Self::Bool, Self::Error>;
     /// The private attribute at `index` of the schema, below `2^64`.
     fn attribute(&mut self, index: u32) -> Result<Self::Int, Self::Error>;
     fn add(&mut self, a: &Self::Int, b: &Self::Int) -> Result<Self::Int, Self::Error>;
@@ -46,9 +49,14 @@ pub trait Backend {
     fn not(&mut self, a: &Self::Bool) -> Result<Self::Bool, Self::Error>;
     /// Whether `a` is in `set`, which is strictly increasing.
     fn member(&mut self, a: &Self::Int, set: &[u64]) -> Result<Self::Bool, Self::Error>;
-    /// The value at `key`, below `2^64`, of the state table at `table` in
-    /// [`Policy::tables`]. Called once per lookup node, in node order.
-    fn lookup(&mut self, table: u32, key: &Self::Int) -> Result<Self::Int, Self::Error>;
+    /// The value at `key`, below `2^64`, of the state table at `table` in [`Policy::tables`],
+    /// and whether the key holds one; the value is 0 when it does not. Called once per lookup
+    /// node, in node order.
+    fn lookup(
+        &mut self,
+        table: u32,
+        key: &Self::Int,
+    ) -> Result<(Self::Int, Self::Bool), Self::Error>;
 }
 
 /// The value of one node: an integer, a boolean or bytes, as its type says.
@@ -77,6 +85,8 @@ pub fn interpret<B: Backend>(policy: &Policy, backend: &mut B) -> Result<B::Bool
     // Each slot reads the slots of its operands, which precede it, so the arena fills in order
     // rather than through an iterator that cannot see what it already produced.
     let mut slots: Vec<Slot<B>> = Vec::with_capacity(policy.nodes().len());
+    // Whether each lookup's key holds a value, by node.
+    let mut found: Vec<Option<B::Bool>> = vec![None; policy.nodes().len()];
     for &node in policy.nodes() {
         let int = |id: NodeId| match &slots[id.index()] {
             Slot::Int(v) => v,
@@ -109,7 +119,18 @@ pub fn interpret<B: Backend>(policy: &Policy, backend: &mut B) -> Result<B::Bool
             Node::Or(a, b) => Slot::Bool(backend.or(boolean(a), boolean(b))?),
             Node::Not(a) => Slot::Bool(backend.not(boolean(a))?),
             Node::In(a, s) => Slot::Bool(backend.member(int(a), policy.set(s))?),
-            Node::Lookup(t, k) => Slot::Int(backend.lookup(t, int(k))?),
+            Node::Lookup(t, k) => {
+                let (value, holds) = backend.lookup(t, int(k))?;
+                found[slots.len()] = Some(holds);
+                Slot::Int(value)
+            }
+            Node::Defined(a) => Slot::Bool(match policy.nodes()[a.index()] {
+                Node::Input(k) => backend.input_defined(k)?,
+                // The type check makes the operand an input or a lookup, which precedes this.
+                _ => found[a.index()]
+                    .clone()
+                    .expect("a lookup precedes its definedness"),
+            }),
         };
         slots.push(slot);
     }

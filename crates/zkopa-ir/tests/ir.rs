@@ -246,9 +246,9 @@ fn encoding_round_trips() {
     assert_eq!(decoded, policy);
     assert_eq!(decoded.encode(), bytes);
     let inputs = [
-        Value::U64(0),
-        Value::Bytes("bøb".as_bytes()),
-        Value::Bool(false),
+        Some(Value::U64(0)),
+        Some(Value::Bytes("bøb".as_bytes())),
+        Some(Value::Bool(false)),
     ];
     // The risk table scores key 2 at 299 and key 300 at 300.
     let risk = |_, key: u64| Some(key.max(299));
@@ -362,6 +362,8 @@ fn random_policy(rng: &mut Rng) -> Policy {
     ints.push(b.input("request.b", FieldType::U64).unwrap());
     bools.push(b.input("request.f", FieldType::Bool).unwrap());
     bytes.push(b.input("request.s", FieldType::Bytes).unwrap());
+    // The nodes whose definedness can be asked: the inputs, then each lookup.
+    let mut maybe = vec![ints[0], ints[1], bools[0], bytes[0]];
     for k in 0..2 {
         ints.push(b.push(Node::Attribute(k)).unwrap());
     }
@@ -380,7 +382,7 @@ fn random_policy(rng: &mut Rng) -> Policy {
         let (x, y) = (pick(rng, &ints), pick(rng, &ints));
         let (p, q) = (pick(rng, &bools), pick(rng, &bools));
         let c = [0, 1, 3, 10, 1 << 40][rng.below(5)];
-        let node = match rng.below(14) {
+        let node = match rng.below(15) {
             0 => Node::Add(x, y),
             1 => Node::MulConst(x, c),
             2 => Node::Mod(x, c.max(1)),
@@ -394,14 +396,17 @@ fn random_policy(rng: &mut Rng) -> Policy {
             10 => Node::Not(p),
             11 => Node::In(x, b.set(vec![0, 2, 7, MAX]).unwrap()),
             12 => Node::Lookup(b.table(["t", "u"][rng.below(2)]).unwrap(), x),
+            13 => Node::Defined(maybe[rng.below(maybe.len())]),
             _ => Node::And(p, p),
         };
         // A node that may grow too wide is skipped, as lowering would reject it.
         match b.push(node) {
             Ok(id) => match node {
-                Node::Add(..) | Node::MulConst(..) | Node::Mod(..) | Node::Lookup(..) => {
-                    ints.push(id)
+                Node::Lookup(..) => {
+                    ints.push(id);
+                    maybe.push(id);
                 }
+                Node::Add(..) | Node::MulConst(..) | Node::Mod(..) => ints.push(id),
                 _ => bools.push(id),
             },
             Err(Error::TooWide { .. } | Error::KeyWidth { .. }) => {}
@@ -438,12 +443,14 @@ fn optimizing_keeps_every_decision() {
         }
         for _ in 0..30 {
             let s = ["x", "y", "z"][rng.below(3)];
-            let inputs = [
+            // Each input is missing one time in four.
+            let values = [
                 Value::U64(rng.value()),
                 Value::U64(rng.value()),
                 Value::Bool(rng.below(2) == 1),
                 Value::Bytes(s.as_bytes()),
             ];
+            let inputs = values.map(|value| (rng.below(4) != 0).then_some(value));
             let attributes = [rng.value(), rng.value()];
             let seed = rng.next();
             let eval = |policy: &Policy| {
@@ -452,7 +459,9 @@ fn optimizing_keeps_every_decision() {
                     .eval_with(&inputs, &attributes, |t, key| {
                         // The same table by name in both policies, whatever its index.
                         let name = names[t as usize].as_bytes()[0];
-                        Some((key ^ seed ^ u64::from(name)) % 9)
+                        let value = (key ^ seed ^ u64::from(name)) % 9;
+                        // Some keys hold nothing.
+                        (value != 0).then_some(value)
                     })
                     .unwrap()
             };

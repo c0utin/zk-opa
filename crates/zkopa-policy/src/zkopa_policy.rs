@@ -80,7 +80,7 @@ pub enum Kind {
         first: FieldType,
         second: FieldType,
     },
-    #[error("the type of `input.{0}` cannot be inferred: it is only compared with fields")]
+    #[error("the type of `input.{0}` cannot be inferred from its uses")]
     UnknownType(String),
     #[error("expected {expected}, found {found}")]
     Type {
@@ -99,6 +99,8 @@ pub enum Kind {
     Constant,
     #[error("a state table key may exceed {} bits", u64::BITS)]
     KeyWidth,
+    #[error("a rule named `{0}` hides the built-in behind an operator the module uses")]
+    Shadowed(String),
     #[error("`{0}` uses itself")]
     Recursion(String),
     #[error("`{0}` is assigned twice in one body")]

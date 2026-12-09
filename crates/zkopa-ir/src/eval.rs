@@ -14,20 +14,23 @@ pub enum Value<'a> {
 }
 
 impl Policy {
-    /// Evaluates a policy that reads no state table. See [`Policy::eval_with`].
+    /// Evaluates the policy with every input supplied and every state table empty. See
+    /// [`Policy::eval_with`].
     pub fn eval(&self, inputs: &[Value<'_>], attributes: &[u64]) -> Result<bool, Error> {
-        self.eval_with(inputs, attributes, |_, _| None)
+        let inputs: Vec<_> = inputs.iter().copied().map(Some).collect();
+        self.eval_with(&inputs, attributes, |_, _| None)
     }
 
     /// Evaluates the policy in the clear with exact integer arithmetic.
     ///
-    /// `inputs` follow [`Policy::inputs`] and `attributes` follow the schema. `state` returns
-    /// the value at a key of a table, by index into [`Policy::tables`]. Every lookup is made,
-    /// in node order, even under a branch the decision does not depend on, because the circuit
-    /// opens every one: a missing key is [`Error::MissingState`], not a deny.
+    /// `inputs` follow [`Policy::inputs`], `None` for an input the handler did not supply, and
+    /// `attributes` follow the schema. `state` returns the value at a key of a table, by index
+    /// into [`Policy::tables`], or `None` when the key holds none. Every lookup is made, in node
+    /// order, even under a branch the decision does not depend on, because the circuit opens
+    /// every one.
     pub fn eval_with(
         &self,
-        inputs: &[Value<'_>],
+        inputs: &[Option<Value<'_>>],
         attributes: &[u64],
         state: impl FnMut(u32, u64) -> Option<u64>,
     ) -> Result<bool, Error> {
@@ -46,9 +49,10 @@ impl Policy {
         let misfit = self.inputs.iter().zip(inputs).find(|&(field, value)| {
             !matches!(
                 (field.ty, value),
-                (FieldType::U64, Value::U64(_))
-                    | (FieldType::Bool, Value::Bool(_))
-                    | (FieldType::Bytes, Value::Bytes(_))
+                (_, None)
+                    | (FieldType::U64, Some(Value::U64(_)))
+                    | (FieldType::Bool, Some(Value::Bool(_)))
+                    | (FieldType::Bytes, Some(Value::Bytes(_)))
             )
         });
         if let Some((field, _)) = misfit {
@@ -58,7 +62,6 @@ impl Policy {
         interpret(
             self,
             &mut Clear {
-                policy: self,
                 inputs,
                 attributes,
                 state,
@@ -70,8 +73,7 @@ impl Policy {
 /// Plain values. The type check bounds every integer node by `MAX_BITS` = 128, so `u128` is
 /// exact.
 struct Clear<'a, S> {
-    policy: &'a Policy,
-    inputs: &'a [Value<'a>],
+    inputs: &'a [Option<Value<'a>>],
     attributes: &'a [u64],
     state: S,
 }
@@ -94,13 +96,20 @@ impl<S: FnMut(u32, u64) -> Option<u64>> Backend for Clear<'_, S> {
         Ok(value.to_vec())
     }
 
-    fn input(&mut self, index: u32, _: FieldType) -> Result<Slot<Self>, Error> {
-        // `eval_with` checked that every input has its field's type.
-        Ok(match self.inputs[index as usize] {
-            Value::U64(v) => Slot::Int(v.into()),
-            Value::Bool(v) => Slot::Bool(v),
-            Value::Bytes(v) => Slot::Bytes(v.to_vec()),
+    fn input(&mut self, index: u32, ty: FieldType) -> Result<Slot<Self>, Error> {
+        // `eval_with` checked that every supplied input has its field's type.
+        Ok(match (self.inputs[index as usize], ty) {
+            (Some(Value::U64(v)), _) => Slot::Int(v.into()),
+            (Some(Value::Bool(v)), _) => Slot::Bool(v),
+            (Some(Value::Bytes(v)), _) => Slot::Bytes(v.to_vec()),
+            (None, FieldType::U64) => Slot::Int(0),
+            (None, FieldType::Bool) => Slot::Bool(false),
+            (None, FieldType::Bytes) => Slot::Bytes(Vec::new()),
         })
+    }
+
+    fn input_defined(&mut self, index: u32) -> Result<bool, Error> {
+        Ok(self.inputs[index as usize].is_some())
     }
 
     fn attribute(&mut self, index: u32) -> Result<u128, Error> {
@@ -151,14 +160,9 @@ impl<S: FnMut(u32, u64) -> Option<u64>> Backend for Clear<'_, S> {
         Ok(u64::try_from(*a).is_ok_and(|v| set.binary_search(&v).is_ok()))
     }
 
-    fn lookup(&mut self, table: u32, key: &u128) -> Result<u128, Error> {
+    fn lookup(&mut self, table: u32, key: &u128) -> Result<(u128, bool), Error> {
         // The type check bounds the key by 64 bits.
-        let key = *key as u64;
-        (self.state)(table, key)
-            .map(u128::from)
-            .ok_or_else(|| Error::MissingState {
-                table: self.policy.tables()[table as usize].clone(),
-                key,
-            })
+        let value = (self.state)(table, *key as u64);
+        Ok((value.unwrap_or(0).into(), value.is_some()))
     }
 }

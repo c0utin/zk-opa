@@ -26,8 +26,8 @@ pub use crate::{
     feed::{FeedUpdate, StateRoot},
     groth16::{PROOF_LEN, PreparedVerifyingKey, Proof, VerifyingKey},
     input::{
-        Field, InputMismatch, Issuer, LOGIN_INPUTS, REQUEST_FIXED_INPUTS, Type, Value,
-        encode_bytes, login_inputs, request_inputs,
+        Field, InputMismatch, Issuer, LOGIN_INPUTS, MAX_FIELDS, REQUEST_FIXED_INPUTS, Type, Value,
+        encode_bytes, login_inputs, request_input_len, request_inputs,
     },
     token::{Claims, TOKEN_LEN, Token},
     wire::{DecodeError, SIGNATURE_LEN, attach_signature},
@@ -219,7 +219,7 @@ impl Verifier {
                      tables,
                      key,
                  }| {
-                    let expected = REQUEST_FIXED_INPUTS + tables.len() + layout.len();
+                    let expected = request_input_len(tables.len(), layout.len());
                     let actual = key.inputs();
                     if actual != expected {
                         return Err(BundleError::PolicyInputCount {

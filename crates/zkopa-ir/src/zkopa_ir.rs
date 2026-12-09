@@ -65,8 +65,12 @@ pub enum Node {
     /// Integer membership in a constant set, by index into the policy's sets ([`Policy::set`]).
     In(NodeId, u32),
     /// The value at an integer key of a state table, by index into [`Policy::tables`]. The key
-    /// is below 2^64, and so is the value. The prover opens it against the table's signed root.
+    /// is below 2^64, and so is the value, which is 0 when the key holds none. The prover opens
+    /// the key against the table's signed root.
     Lookup(u32, NodeId),
+    /// Whether an [`Node::Input`] was supplied, or a [`Node::Lookup`]'s key holds a value. Rego
+    /// calls a missing value undefined, and an expression that reads one fails.
+    Defined(NodeId),
 }
 
 /// The type of a node's value.
@@ -390,6 +394,11 @@ impl Builder {
                 }
                 Type::U64
             }
+            Node::Defined(a) => match self.nodes.get(a.index()) {
+                Some(Node::Input(_) | Node::Lookup(..)) => Type::Bool,
+                Some(_) => return Err(Error::Type { node: at }),
+                None => return Err(Error::Operand { node: at }),
+            },
             Node::Bytes(_) | Node::Attribute(_) | Node::In(..) | Node::Lookup(..) => {
                 return Err(out_of_range);
             }
@@ -461,6 +470,4 @@ pub enum Error {
     InputType(String),
     #[error("expected {expected} attributes, got {got}")]
     AttributeCount { expected: usize, got: usize },
-    #[error("no value for key {key} of state table `{table}`")]
-    MissingState { table: String, key: u64 },
 }

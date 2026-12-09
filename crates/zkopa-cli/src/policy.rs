@@ -121,36 +121,27 @@ pub fn eval(args: Eval) -> anyhow::Result<()> {
         .with_context(|| format!("{} has no rule {}", args.policy_file.display(), args.policy))?;
     let json = files::input_json(&args.input)?;
     let input = files::input(&json)?;
-    // The kernel denies extra fields, so the evaluator refuses them too.
-    if input.len() != policy.inputs().len() {
-        bail!(
-            "{} needs exactly the fields {}",
-            args.policy,
-            policy
-                .inputs()
-                .iter()
-                .map(|field| field.name.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
+    // A field may be left out, as the kernel allows, but one outside the layout is a mistake.
+    if let Some((name, _)) = input
+        .iter()
+        .find(|(name, _)| !policy.inputs().iter().any(|field| field.name == *name))
+    {
+        bail!("{} has no field {name}", args.policy);
     }
-    let values = policy
+    let values: Vec<_> = policy
         .inputs()
         .iter()
         .map(|field| {
-            let (_, value) = input
-                .iter()
-                .find(|(name, _)| *name == field.name)
-                .with_context(|| format!("input has no field {}", field.name))?;
-            Ok(match *value {
+            let (_, value) = input.iter().find(|(name, _)| *name == field.name)?;
+            Some(match *value {
                 Value::U64(v) => zkopa_ir::Value::U64(v),
                 Value::Bool(v) => zkopa_ir::Value::Bool(v),
                 Value::Bytes(v) => zkopa_ir::Value::Bytes(v),
             })
         })
-        .collect::<anyhow::Result<Vec<_>>>()?;
+        .collect();
     let allowed = policy
-        .eval(&values, &attributes)
+        .eval_with(&values, &attributes, |_, _| None)
         .with_context(|| format!("evaluating {}", args.policy))?;
     println!("{allowed}");
     Ok(())

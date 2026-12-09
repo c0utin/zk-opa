@@ -586,7 +586,7 @@ allow if {
     };
     let allow = |amount, risk, limit| {
         policy.eval_with(
-            &[Value::U64(amount), Value::U64(3)],
+            &[Some(Value::U64(amount)), Some(Value::U64(3))],
             &[7, 0, 0],
             state(risk, limit),
         )
@@ -594,14 +594,15 @@ allow if {
     assert!(allow(110, 49, 100).unwrap());
     assert!(!allow(111, 49, 100).unwrap());
     assert!(!allow(1, 50, 100).unwrap());
-    // A key the client cannot open makes the request unprovable rather than undefined.
-    assert_eq!(
-        policy.eval_with(&[Value::U64(1), Value::U64(4)], &[7, 0, 0], state(0, 0)),
-        Err(zkopa_ir::Error::MissingState {
-            table: "limits".into(),
-            key: 4
-        })
-    );
+    // A key that holds nothing is undefined, as in OPA, so the rule does not hold.
+    let at_4 = |amount| {
+        policy.eval_with(
+            &[Some(Value::U64(amount)), Some(Value::U64(4))],
+            &[7, 0, 0],
+            state(0, 0),
+        )
+    };
+    assert_eq!(at_4(0), Ok(false));
 }
 
 #[test]

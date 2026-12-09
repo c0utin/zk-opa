@@ -42,14 +42,15 @@ fn layout(policy: &Policy) -> Vec<Field> {
         .collect()
 }
 
-/// Whether the circuit is satisfied for these values, opening `C` honestly.
-fn circuit(policy: &Policy, input: &[Value<'_>], attributes: &[u64]) -> bool {
+/// Whether the circuit is satisfied for these values, opening `C` honestly. `None` is a field
+/// the handler left out.
+fn circuit(policy: &Policy, input: &[Option<Value<'_>>], attributes: &[u64]) -> bool {
     let blinding = Fr::from(1234u64);
     let layout = layout(policy);
     let named: Vec<_> = layout
         .iter()
         .zip(input)
-        .map(|(f, &v)| (f.name.as_str(), v))
+        .filter_map(|(f, &v)| Some((f.name.as_str(), v?)))
         .collect();
     let public = zkopa_kernel::request_inputs(
         &claims(attributes, blinding),
@@ -63,22 +64,28 @@ fn circuit(policy: &Policy, input: &[Value<'_>], attributes: &[u64]) -> bool {
     is_satisfied(RequestCircuit::new(policy, &public, attributes, blinding, &[]).unwrap()).unwrap()
 }
 
-fn eval(policy: &Policy, input: &[Value<'_>], attributes: &[u64]) -> bool {
+fn eval(policy: &Policy, input: &[Option<Value<'_>>], attributes: &[u64]) -> bool {
     let input: Vec<_> = input
         .iter()
-        .map(|&v| match v {
-            Value::U64(v) => zkopa_ir::Value::U64(v),
-            Value::Bool(v) => zkopa_ir::Value::Bool(v),
-            Value::Bytes(v) => zkopa_ir::Value::Bytes(v),
+        .map(|v| {
+            v.map(|v| match v {
+                Value::U64(v) => zkopa_ir::Value::U64(v),
+                Value::Bool(v) => zkopa_ir::Value::Bool(v),
+                Value::Bytes(v) => zkopa_ir::Value::Bytes(v),
+            })
         })
         .collect();
-    policy.eval(&input, attributes).unwrap()
+    policy.eval_with(&input, attributes, |_, _| None).unwrap()
 }
 
 /// Checks the circuit against the evaluator on every case and that both outcomes occur.
-fn agree<'a>(policy: &Policy, cases: impl IntoIterator<Item = (Vec<Value<'a>>, [u64; 3])>) {
+fn agree<'a, V: Into<Option<Value<'a>>>>(
+    policy: &Policy,
+    cases: impl IntoIterator<Item = (Vec<V>, [u64; 3])>,
+) {
     let mut seen = [0; 2];
     for (input, attributes) in cases {
+        let input: Vec<Option<Value<'a>>> = input.into_iter().map(Into::into).collect();
         let expected = eval(policy, &input, &attributes);
         assert_eq!(
             circuit(policy, &input, &attributes),
@@ -254,7 +261,10 @@ fn attributes_must_open_the_commitment() {
 
 #[test]
 fn a_lookup_must_open_the_signed_root() {
-    let policies = compile("package p\nallow if data.limits[input.request.account] >= 100\n");
+    // `not` makes both an absent key and a held 50 allow, so a prover gains by lying either way.
+    let policies = compile(
+        "package p\nallow if data.limits[input.request.account] >= 100\nlow if not data.limits[input.request.account] == 50\n",
+    );
     let policy = &policies[0];
     let blinding = Fr::from(1234u64);
     let attributes = [0, 0, 0];
@@ -279,16 +289,89 @@ fn a_lookup_must_open_the_signed_root() {
         value,
         siblings: tree.siblings(key),
     };
-    assert!(satisfied(tree.root(), 7, open(7, 150)));
+    assert!(satisfied(tree.root(), 7, open(7, Some(150))));
     // Key 8 holds 50: its honest opening denies, and claiming 150 does not open the root.
-    assert!(!satisfied(tree.root(), 8, open(8, 50)));
-    assert!(!satisfied(tree.root(), 8, open(8, 150)));
+    assert!(!satisfied(tree.root(), 8, open(8, Some(50))));
+    assert!(!satisfied(tree.root(), 8, open(8, Some(150))));
     // Key 7's opening does not open key 8, and no opening opens another root.
-    assert!(!satisfied(tree.root(), 8, open(7, 150)));
+    assert!(!satisfied(tree.root(), 8, open(7, Some(150))));
     let other: StateTree = [(7, 150)].into_iter().collect();
-    assert!(!satisfied(other.root(), 7, open(7, 150)));
-    // An absent key's leaf is empty, which no value's leaf matches.
-    assert!(!satisfied(tree.root(), 9, open(9, 0)));
+    assert!(!satisfied(other.root(), 7, open(7, Some(150))));
+    // An absent key is undefined, so the comparison does not hold, and no value opens it.
+    assert!(!satisfied(tree.root(), 9, open(9, None)));
+    assert!(!satisfied(tree.root(), 9, open(9, Some(0))));
+    assert!(!satisfied(tree.root(), 9, open(9, Some(150))));
+
+    let low = &policies[1];
+    let low = |account: u64, opening: Opening| {
+        let public = zkopa_kernel::request_inputs(
+            &claims(&attributes, blinding),
+            "transfers",
+            low.path(),
+            &[tree.root()],
+            &layout(low),
+            &[("request.account", Value::U64(account))],
+        )
+        .unwrap();
+        let openings = [opening];
+        is_satisfied(RequestCircuit::new(low, &public, &attributes, blinding, &openings).unwrap())
+            .unwrap()
+    };
+    assert!(low(9, open(9, None)));
+    assert!(low(7, open(7, Some(150))));
+    assert!(!low(8, open(8, Some(50))));
+    // Calling held key 8 empty would allow, and so would calling empty key 9 held with 0.
+    assert!(!low(8, open(8, None)));
+    let mut holds_zero = open(9, Some(0));
+    holds_zero.siblings = tree.siblings(9);
+    assert!(!low(9, holds_zero));
+    // An empty key's value is 0, and a held one's leaf is never the empty leaf.
+    assert!(!low(9, open(9, Some(50))));
+}
+
+#[test]
+fn missing_fields_match_the_evaluator() {
+    let policies = compile(
+        r#"
+package p
+
+compare if not input.request.m > 1
+
+unify if not input.request.m == 1
+
+flag if not input.request.f
+
+both if {
+    input.request.m + 1 >= input.subject.income
+    input.request.s == "x"
+}
+
+bound if {
+    m := input.request.m
+    not m > 3
+}
+"#,
+    );
+    let mut rng = StdRng::seed_from_u64(13);
+    for policy in &policies {
+        let cases: Vec<_> = (0..120)
+            .map(|_| {
+                let input: Vec<Option<Value<'_>>> = policy
+                    .inputs()
+                    .iter()
+                    .map(|field| {
+                        (rng.gen_range(0..3) != 0).then(|| match field.ty {
+                            FieldType::U64 => Value::U64(rng.gen_range(0..6)),
+                            FieldType::Bool => Value::Bool(rng.r#gen()),
+                            FieldType::Bytes => Value::Bytes([b"x", b"y"][rng.gen_range(0..2)]),
+                        })
+                    })
+                    .collect();
+                (input, [rng.gen_range(0..6), 0, 0])
+            })
+            .collect();
+        agree(policy, cases);
+    }
 }
 
 #[test]

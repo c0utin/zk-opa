@@ -26,7 +26,11 @@ fn operands(node: Node) -> impl Iterator<Item = NodeId> {
         | Node::Eq(a, b)
         | Node::And(a, b)
         | Node::Or(a, b) => (Some(a), Some(b)),
-        Node::MulConst(a, _) | Node::Mod(a, _) | Node::Not(a) | Node::In(a, _) => (Some(a), None),
+        Node::MulConst(a, _)
+        | Node::Mod(a, _)
+        | Node::Not(a)
+        | Node::In(a, _)
+        | Node::Defined(a) => (Some(a), None),
         Node::Lookup(_, k) => (Some(k), None),
         Node::Int(_) | Node::Bool(_) | Node::Bytes(_) | Node::Input(_) | Node::Attribute(_) => {
             (None, None)
@@ -77,6 +81,7 @@ fn rebuild(policy: &Policy, keep: &[bool], fold: bool) -> Policy {
             Node::And(x, y) => Node::And(m(x), m(y)),
             Node::Or(x, y) => Node::Or(m(x), m(y)),
             Node::Not(x) => Node::Not(m(x)),
+            Node::Defined(x) => Node::Defined(m(x)),
             leaf @ (Node::Int(_) | Node::Bool(_) | Node::Input(_) | Node::Attribute(_)) => leaf,
         };
         let folded = if fold {
