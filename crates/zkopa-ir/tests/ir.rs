@@ -326,3 +326,138 @@ fn schema_names_are_unique_and_ordered() {
         Err(Error::DuplicateName("a".into()))
     );
 }
+
+/// splitmix64: a deterministic source of test values, with no dependency.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+
+    /// Small values, edges of 64 bits, and anything.
+    fn value(&mut self) -> u64 {
+        match self.below(4) {
+            0 => self.next(),
+            1 => [0, 1, 2, 3, MAX - 1, MAX][self.below(6)],
+            _ => self.next() % 8,
+        }
+    }
+}
+
+/// A random well-typed policy over every node kind, with many constants and repeated operands
+/// so that most rewrites apply.
+fn random_policy(rng: &mut Rng) -> Policy {
+    let mut b = Builder::new(&schema(2));
+    let (mut ints, mut bools, mut bytes) = (vec![], vec![], vec![]);
+    ints.push(b.input("request.a", FieldType::U64).unwrap());
+    ints.push(b.input("request.b", FieldType::U64).unwrap());
+    bools.push(b.input("request.f", FieldType::Bool).unwrap());
+    bytes.push(b.input("request.s", FieldType::Bytes).unwrap());
+    for k in 0..2 {
+        ints.push(b.push(Node::Attribute(k)).unwrap());
+    }
+    for c in [0, 1, 2, 7, MAX] {
+        ints.push(b.push(Node::Int(c)).unwrap());
+    }
+    for v in [false, true] {
+        bools.push(b.push(Node::Bool(v)).unwrap());
+    }
+    for s in ["x", "y"] {
+        let index = b.bytes(s.as_bytes()).unwrap();
+        bytes.push(b.push(Node::Bytes(index)).unwrap());
+    }
+    for _ in 0..40 {
+        let pick = |rng: &mut Rng, pool: &Vec<NodeId>| pool[rng.below(pool.len())];
+        let (x, y) = (pick(rng, &ints), pick(rng, &ints));
+        let (p, q) = (pick(rng, &bools), pick(rng, &bools));
+        let c = [0, 1, 3, 10, 1 << 40][rng.below(5)];
+        let node = match rng.below(14) {
+            0 => Node::Add(x, y),
+            1 => Node::MulConst(x, c),
+            2 => Node::Mod(x, c.max(1)),
+            3 => Node::Lt(x, y),
+            4 => Node::Le(x, y),
+            5 => Node::Eq(x, y),
+            6 => Node::Eq(p, q),
+            7 => Node::Eq(pick(rng, &bytes), pick(rng, &bytes)),
+            8 => Node::And(p, q),
+            9 => Node::Or(p, q),
+            10 => Node::Not(p),
+            11 => Node::In(x, b.set(vec![0, 2, 7, MAX]).unwrap()),
+            12 => Node::Lookup(b.table(["t", "u"][rng.below(2)]).unwrap(), x),
+            _ => Node::And(p, p),
+        };
+        // A node that may grow too wide is skipped, as lowering would reject it.
+        match b.push(node) {
+            Ok(id) => match node {
+                Node::Add(..) | Node::MulConst(..) | Node::Mod(..) | Node::Lookup(..) => {
+                    ints.push(id)
+                }
+                _ => bools.push(id),
+            },
+            Err(Error::TooWide { .. } | Error::KeyWidth { .. }) => {}
+            Err(e) => panic!("{e}"),
+        }
+    }
+    let root = *bools.last().unwrap();
+    b.finish("p/allow".into(), root).unwrap()
+}
+
+#[test]
+fn optimizing_keeps_every_decision() {
+    let mut rng = Rng(7);
+    let mut shrunk = 0;
+    for _ in 0..300 {
+        let policy = random_policy(&mut rng);
+        let optimized = policy.optimize();
+        assert_eq!(optimized.inputs(), policy.inputs());
+        assert_eq!(
+            optimized.optimize(),
+            optimized,
+            "optimizing twice changes nothing"
+        );
+        assert!(optimized.nodes().len() <= policy.nodes().len());
+        shrunk += usize::from(optimized.nodes().len() < policy.nodes().len());
+        // Every table the optimized policy keeps, it reads.
+        for (t, _) in optimized.tables().iter().enumerate() {
+            assert!(
+                optimized
+                    .nodes()
+                    .iter()
+                    .any(|n| matches!(n, Node::Lookup(u, _) if *u as usize == t))
+            );
+        }
+        for _ in 0..30 {
+            let s = ["x", "y", "z"][rng.below(3)];
+            let inputs = [
+                Value::U64(rng.value()),
+                Value::U64(rng.value()),
+                Value::Bool(rng.below(2) == 1),
+                Value::Bytes(s.as_bytes()),
+            ];
+            let attributes = [rng.value(), rng.value()];
+            let seed = rng.next();
+            let eval = |policy: &Policy| {
+                let names = policy.tables().to_vec();
+                policy
+                    .eval_with(&inputs, &attributes, |t, key| {
+                        // The same table by name in both policies, whatever its index.
+                        let name = names[t as usize].as_bytes()[0];
+                        Some((key ^ seed ^ u64::from(name)) % 9)
+                    })
+                    .unwrap()
+            };
+            assert_eq!(eval(&optimized), eval(&policy), "{policy:?}");
+        }
+    }
+    assert!(shrunk > 250, "only {shrunk} of 300 policies shrank");
+}

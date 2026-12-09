@@ -114,7 +114,10 @@ impl<'a> Lower<'a> {
     }
 
     pub fn finish(self, path: String, root: NodeId, span: Span) -> Result<Policy, Error> {
-        self.b.finish(path, root).map_err(|e| at(span, Kind::Ir(e)))
+        self.b
+            .finish(path, root)
+            .map(|policy| policy.optimize())
+            .map_err(|e| at(span, Kind::Ir(e)))
     }
 
     pub fn decision(&mut self, decision: &Decision<'_>) -> Result<NodeId, Error> {

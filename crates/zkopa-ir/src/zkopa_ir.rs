@@ -9,6 +9,7 @@
 mod backend;
 mod codec;
 mod eval;
+mod optimize;
 
 pub use backend::{Backend, Slot, interpret};
 pub use eval::Value;
